@@ -116,33 +116,45 @@ Matches may overlap, every start position in the sequence is tried.
 
 =cut
 sub assign($self, $elm_name, $regex, $string, $morf_regions, $dis_regions) {
+
+    #Class level filters only depend on the ELM class, so check them once
+    #up front and skip scanning the sequence entirely if the class is excluded
+    if ($self->go_filter and $self->library->go_terms_version) {
+        return unless $self->_go_filter_ok($elm_name);
+    }
+    if ($self->organism_filter) {
+        return unless $self->_organism_filter_ok($elm_name);
+    }
+
+    #Hoist per match options out of the loop to avoid repeated accessor calls
+    my $excluded_seqs   = $self->logic_filter ? $self->_logic_excluded_seqs($elm_name) : undef;
+    my $max_probability = $self->max_elm_probability;
+    my $min_complexity  = $self->min_elm_complexity;
+    my $morf_filter     = $self->morf_filter;
+    my $disorder_filter = $self->disorder_filter;
+    my $matcher         = $self->_compiled_regex($regex);
+
     my @ret;
     my ($start,$end,$seq,$prob,$entropy,$entrorate);
     #Zero width lookahead so that overlapping motif instances are all found
-    while ($string =~ /(?=($regex))/g) {
+    while ($string =~ /$matcher/g) {
         ($start,$end,$seq) = ($-[1]+1, $+[1], $1);
         next if $end < $start; #Ignore empty matches
-        if ($self->logic_filter) {
-            next unless $self->_logic_filter_ok($elm_name,$seq);
+        if ($excluded_seqs) {
+            next if exists $excluded_seqs->{$seq};
         }
         ($prob, $entropy, $entrorate) = score($seq);
-        if ($self->max_elm_probability) {
-            next if $prob > $self->max_elm_probability;
+        if ($max_probability) {
+            next if $prob > $max_probability;
         }
-        if ($self->min_elm_complexity) {
-            next if $entrorate < $self->min_elm_complexity;
+        if ($min_complexity) {
+            next if $entrorate < $min_complexity;
         }
-        if ($self->morf_filter) {
+        if ($morf_filter) {
             next unless any_overlap($start,$end,$morf_regions);
         }
-        if ($self->disorder_filter) {
+        if ($disorder_filter) {
             next unless any_overlap($start,$end,$dis_regions);
-        }
-        if ($self->go_filter and $self->library->go_terms_version) {
-            next unless $self->_go_filter_ok($elm_name);
-        }
-        if ($self->organism_filter) {
-            next unless $self->_organism_filter_ok($elm_name);
         }
         push @ret, [$elm_name, $start, $end, $seq, $prob, $entropy, $entrorate];
     }
@@ -195,22 +207,39 @@ sub mask($self,$sequence,$assignments,%opt) {
     $sequence;
 }
 
-sub _logic_filter_ok($self, $elm_name, $seq, %opt) {
+#Compile each ELM regex once, wrapped in a zero width lookahead so overlapping matches are found
+sub _compiled_regex($self, $regex) {
+    return $self->{_regex_cache}{$regex} //= qr/(?=($regex))/;
+}
+
+#Set of instance sequences with the given logic (default FP) for an ELM class.
+#Cached per class, and rebuilt if the library's instance data is replaced.
+sub _logic_excluded_seqs($self, $elm_name, $logic = 'FP') {
     my $instances = $self->library->elms->{$elm_name}{instances} // [];
-    my $logic = $opt{logic} // 'FP'; #Default to removing only False Positives
-    my $is_excluded = grep { defined $_->{logic} and $_->{logic} eq $logic and defined $_->{seq} and $_->{seq} eq $seq } @$instances;
-    return $is_excluded ? 0 : 1;
+    my $cached = $self->{_logic_cache}{$logic}{$elm_name};
+    return $cached->{seqs} if $cached and $cached->{instances} == $instances;
+    my %seqs = map { $_->{seq} => undef }
+               grep { defined $_->{logic} and $_->{logic} eq $logic and defined $_->{seq} } @$instances;
+    $self->{_logic_cache}{$logic}{$elm_name} = { instances => $instances, seqs => \%seqs };
+    return \%seqs;
+}
+
+sub _logic_filter_ok($self, $elm_name, $seq, %opt) {
+    return exists $self->_logic_excluded_seqs($elm_name, $opt{logic} // 'FP')->{$seq} ? 0 : 1;
 }
 
 sub _go_filter_ok($self, $elm_name) {
-     my %elms = %{ $self->library->elms };
-     return 0 != scalar grep {$self->go_filter eq $_->{go_id}} @{$elms{$elm_name}{go_terms}};
+    my $go_filter = $self->go_filter;
+    my $go_terms = $self->library->elms->{$elm_name}{go_terms} // [];
+    return 0 != grep { defined $_->{go_id} and $_->{go_id} eq $go_filter } @$go_terms;
 }
 
 sub _organism_filter_ok($self, $elm_name) {
-     # At least one true positive (TP) example from a substr match to the organism text must exit
-     my %elms = %{ $self->library->elms };
-     return 0 != scalar grep {$_->{logic} eq 'TP' and index(fc $_->{organism}, fc $self->organism_filter ) != -1} @{$elms{$elm_name}{instances}};
+    # At least one true positive (TP) example from a substr match to the organism text must exist
+    my $organism = fc $self->organism_filter;
+    my $instances = $self->library->elms->{$elm_name}{instances} // [];
+    return 0 != grep { defined $_->{logic} and $_->{logic} eq 'TP'
+                       and defined $_->{organism} and index(fc $_->{organism}, $organism) != -1 } @$instances;
 }
 
 =head1 AUTHOR

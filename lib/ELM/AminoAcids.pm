@@ -50,6 +50,10 @@ $amino_probs{J} = $amino_probs{I} + $amino_probs{L};
 #Probability of an amino acid given an amino acid, maximum confusion minimum self information
 $amino_probs{X} = 1.0;
 
+#Precompute each amino acid's self information contribution, used by score() for every motif match
+our $LOG2 = log(2.0);
+my %amino_entropy = map { $_ => $amino_probs{$_} * (log(1.0/$amino_probs{$_})/$LOG2) } keys %amino_probs;
+
 =head1 SYNOPSIS
 
 This module exports functions related to amino acid specific calculation
@@ -77,21 +81,24 @@ Get the scores for a whole amino acid sequence
 
 =cut
 sub score($sequence) {
-    #my @aminos = unpack 'C*', $sequence;
     warn "Sequence was empty" and return (0.0,0.0) if $sequence eq '';
-    my @aminos = split //, $sequence;
-    my $a = shift(@aminos);
-    while ($a eq 'U' or $a eq 'O') { $a = shift(@aminos); }
-    my $prob = amino_prob($a);
-    my $log = log(2.0);
-    my $entropy = $prob * (log(1/$prob)/$log);
-    #$prob *= amino_prob($_) for @aminos;
-    foreach my $amino (@aminos) {
-        if ( (uc $amino eq 'U') or (uc $amino eq 'O') ) { next; }
-        $prob *= amino_prob($amino);
-        $entropy += amino_prob($amino) * (log(1.0/amino_prob($amino))/$log);
+    my ($prob, $entropy, $scored) = (1.0, 0.0, 0);
+    foreach my $amino (split //, $sequence) {
+        #Selenocysteine and pyrrolysine are rare enough to be ignored
+        next if $amino eq 'U' or $amino eq 'O' or $amino eq 'u' or $amino eq 'o';
+        my $p = $amino_probs{$amino};
+        if (defined $p) {
+            $prob *= $p;
+            $entropy += $amino_entropy{$amino};
+        } else {
+            $p = amino_prob($amino); #Warns about the unknown residue
+            $prob *= $p;
+            $entropy += $p * (log(1.0/$p)/$LOG2);
+        }
+        $scored++;
     }
-    
+    $prob = 1.0 unless $scored;
+
     return ($prob,$entropy,$entropy / length $sequence);
 }
 
