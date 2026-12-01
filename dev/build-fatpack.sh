@@ -33,10 +33,18 @@ sort -u -o "$work/trace" "$work/trace"
 
 # Compiled (XS) modules that are only used when available and have a core
 # Perl fallback, so they are left out of the bundle:
-#   Clone - BioPerl's Bio::Root::Root falls back to core Storable
-optional_xs='^(Clone)\.pm$'
+#   Clone            - BioPerl's Bio::Root::Root falls back to core Storable
+#   Cpanel::JSON::XS - ELM::Library falls back to core JSON::PP
+optional_xs='^(Clone|Cpanel/JSON/XS)\.pm$'
 grep -Ev "$optional_xs" "$work/trace" > "$work/trace.bundle" || true
-mv "$work/trace.bundle" "$work/trace"
+
+# Never bundle modules that ship with Perl 5.20 (the oldest supported). cpanm
+# may install newer copies of them (e.g. Encode, List::Util) as dependencies,
+# but the single file must use the running Perl's own core modules.
+perl -MModule::CoreList -ne '
+    chomp; (my $module = $_) =~ s{\.pm\z}{}; $module =~ s{/}{::}g;
+    print "$_\n" unless Module::CoreList::is_core($module, undef, 5.020);
+' "$work/trace.bundle" > "$work/trace"
 
 echo "==> Collecting distributions"
 # Whole distributions are bundled, as in earlier releases, so e.g. every
