@@ -1,0 +1,166 @@
+NAME
+    *melm* - mELM masking of assigned ELM motifs
+
+USAGE
+     melm [h,v,u,U,c,i,a,G,E,X,m,n,C,P,l,t,M,D,d,g,o] <SEQ FILES...>
+        -h, --help
+            this message
+        -v, --verbose
+            receive information about what melm is doing
+        -u, --update 
+            download and start using the latest class definitions from ELM.eu.org
+        -U, --upgrade
+            upgrade mELM to the latest version from GitHub.com/MattOates/melm
+        -c, --list-classes
+            get TSV output for the current ELM classes library melm is using 
+        -i, --list-instances
+            get TSV output of all the ELM instances held in the melm cache
+        -a, --assign
+            do not mask sequences, instead output a TSV format of all the ELM assignments made per sequence
+        -G, --GFF3
+            produce GFF3 output when using --assign, useful if you wish to add this assignment to a genome browser or similar
+        -E <>, --max-class-expect=<>
+            filter out ELM classes based on their annotated expectation, bigger E means allow for more common motifs
+        -X, --hard-mask
+            when masking use replacement 'x' characters instead of just making lower case (soft masking)
+        -m, --mask-motifs
+            instead of masking sequence free of motifs mask the motif rich regions
+        -n <>, --num-elms=<>
+            threshold number of elms per residue assigned to mask on
+        -C <>, --min-elm-complexity=<>
+            set a minimum limit of complexity rate to assign an ELM, larger number means more complex motifs included
+        -P <>, --max-elm-probability=<>
+            set the maximum ELM probability, if a short motif is found with high probability its perhaps too common to be a true positive
+        -l, --logic-filter
+            turn on ELM instance-logic filtering, if there are known false positive ELMs of this class matching the assigned sequence exclude from results 
+        -t <>, --type=<>
+            only include ELM classes of a given type: CLV (cleavage sites), DEG (degradation sites), DOC (docking sites), LIG (ligand binding sites), MOD (ptm sites), TRG (targeting sites)
+        -M, --morf-filter
+            if ANCHOR is installed use that to filter ELM output based on those having shared coverage with a predicted MoRF region
+        -D, --disorder-filter
+            if ANCHOR is installed use that to filter ELM output based on ANCHOR's IUPred disorder prediction, only include ELMs that fall within disordered regions
+        -d <>, --anchor-datapath=<>
+            provide the location of the anchor data path, mELM will otherwise assume it's in the same directory as your anchor binary
+        -g <>, --go-filter=<>
+            turn on GO filtering, only show results for ELM classes that have been associated with the GO ID specified
+        -o <>, --organism-filter=<>
+            turn on organism filtering, only show results for ELM instances that have been observed in a given organism
+
+DESCRIPTION
+    mELM lets you get Eukaryotic Linear Motif assignments to protein
+    sequences. The script automatically downloads the latest ELM library for
+    you from http://elm.eu.org when you first use it.
+
+    Please make sure to cite the original ELM authors when using mELM
+    results: Holger Dinkel, Kim Van Roey, Sushama Michael, Norman E. Davey,
+    Robert J. Weatheritt, Diana Born, Tobias Speck, Daniel Krüger, Gleb
+    Grebnev, Marta Kubań, Marta Strumillo, Bora Uyar, Aidan Budd, Brigitte
+    Altenberg, Markus Seiler, Lucía B. Chemes, Juliana Glavina, Ignacio E.
+    Sánchez, Francesca Diella, and Toby J. Gibson (2014) The eukaryotic
+    linear motif resource ELM: 10 years and counting Nucl. Acids Res.
+    42(D1): D259-D266 doi:10.1093/nar/gkt1047
+
+    If you have used mELM with ANCHOR predictions please cite the following:
+    Bálint Mészáros, István Simon and Zsuzsanna Dosztányi (2009) Prediction
+    of Protein Binding Regions in Disordered Proteins PLoS Comput Biol 5(5):
+    e1000376. doi:10.1371/journal.pcbi.1000376
+
+EXAMPLES
+    First time running the script, get the ELM library locally installed to
+    your home
+
+        melm --update
+
+    Soft mask regions of a protein that do not contain any plausible ELM
+    motifs
+
+        melm human_proteins.fa > human_proteins_motifs.fa
+
+    Soft mask all regions of a protein that contain less than two linear
+    motif classes, accounting for known false positives
+
+        melm --num-elms=2 --logic-filter human_proteins.fa > human_proteins_motif_rich.fa
+
+    Mask all PTM sites with 'X' in a set of seqences
+
+        melm --hard-mask --mask-motifs --type=MOD human_proteins.fa > human_no_ptms.fa
+
+    Get a GFF3 file for a whole genome's worth of protein annotations
+
+        melm --assign --GFF3 human_proteins.fa > human_motifs.gff3
+
+    Get another GFF3 file but this time be strict on assignment to those
+    active in native disordered state from the nucleus
+
+        melm --assign --GFF3 --logic-filter --disorder-filter --go-filter=0005634 --organism-filter=sapiens human_proteins.fa > disordered_hiqual_human_nucleus_motifs.gff3
+
+    Get the latest ELM classes library for use in another script or by
+    yourself
+
+        melm --update --list-classes
+
+    Get the latest ELM instances library for use in another script or by
+    yourself
+
+        melm --update --list-instances
+
+AUTHOR
+    Matt Oates - *mattoates@gmail.com*
+
+LICENSE
+        melm - Mask and assign ELM motifs in protein sequence libraries
+        (C) 2014-2022  Dr Matt E. Oates
+
+        This program is free software: you can redistribute it and/or modify
+        it under the terms of the GNU Affero General Public License as
+        published by the Free Software Foundation, either version 3 of the
+        License, or (at your option) any later version.
+
+        This program is distributed in the hope that it will be useful,
+        but WITHOUT ANY WARRANTY; without even the implied warranty of
+        MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+        GNU Affero General Public License for more details.
+
+        You should have received a copy of the GNU Affero General Public License
+        along with this program.  If not, see <http://www.gnu.org/licenses/>.
+
+EDIT HISTORY
+    2026-12-01 * v1.4.4: bug fixes (ANCHOR filters, logic filter, option
+    parsing, overlapping motifs), speedups, JSON library cache, refreshed
+    bundled ELM data with GO terms. See CHANGES.md
+
+    2022-06-10 * Added GO data support and bumped the version for release
+
+    2019-05-17 * Updated timeout so that downloads from ELM.eu.org are more
+    likely to succeed. * Cut a new maintenance release 1.4.3
+
+    2016-07-05 - Matt Oates * Majority of refactor complete
+
+    2016-06-25 - Matt Oates * Huge refactor into split packages allowing
+    more ELM based tools, releases now are fatpacks
+
+    2016-05-23 - Matt Oates * Removed bitrot due to changes at ELM.eu.org
+    and enabled support for v1.4 of ELM
+
+    2014-09-10 * Allowed for the script to upgrade itself from GitHub and
+    made it a bit more friendly to use
+
+    2014-09-09 - Matt Oates * Integrated ANCHOR predictions if this is
+    installed on the system (independent of OS) * Limit motif assignment to
+    predicted binding regions (MoRF) * Limit motif assignment to predicted
+    disordered regions
+
+    2014-09-08 - Matt Oates * ELM instance downloading * False Positive
+    logic filtering based on ELM instances library. * GFF3 and assignment
+    output
+
+    2014-09-05 - Matt Oates * Masking with only specific ELM classes
+    included based on expect value and motif type
+
+    2014-08-30 - Matt Oates * First features added.
+
+TODO
+        * Create an HTML output report with everything in
+        * Get the interaction partner data and report on it
+        * Do some domain assignment and match up the PDB interaction partners
+
