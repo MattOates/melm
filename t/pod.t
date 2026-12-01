@@ -13,4 +13,5 @@ my $min_tp = 1.22;
 eval "use Test::Pod $min_tp";
 plan skip_all => "Test::Pod $min_tp required for testing POD" if $@;
 
-all_pod_files_ok();
+# Check the script as well as the modules (the default only looks in lib/ or blib/)
+all_pod_files_ok(all_pod_files(qw(lib bin)));
