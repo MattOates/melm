@@ -7,6 +7,7 @@
    * Fixed GFF3 Alias and --list-classes/--list-instances headers printing Perl object addresses
    * Overlapping motif matches are now all reported
    * Added unit and CLI tests
+   * Replaced Travis CI with GitHub Actions (Perl 5.20-5.40 on Linux, plus macOS), coverage via Coveralls
 
 ###2019-05-17
    * Updated timeout so that downloads from ELM.eu.org are more likely to succeed.

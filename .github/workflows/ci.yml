@@ -1,0 +1,69 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Perl ${{ matrix.perl }} on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest]
+        # 5.20 is the minimum supported version (signatures/postfix deref)
+        perl: ['5.20', '5.26', '5.32', '5.36', '5.40']
+        include:
+          - os: macos-latest
+            perl: '5.40'
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system libraries for BioPerl
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libxml2-dev libexpat1-dev libdb-dev
+
+      - uses: shogo82148/actions-setup-perl@v1
+        with:
+          perl-version: ${{ matrix.perl }}
+          install-modules-with: cpanm
+          install-modules-args: --notest
+          enable-modules-cache: true
+
+      - name: Run tests
+        run: prove -lr t
+
+  author:
+    name: Author tests and coverage
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system libraries for BioPerl
+        run: sudo apt-get update && sudo apt-get install -y libxml2-dev libexpat1-dev libdb-dev
+
+      - uses: shogo82148/actions-setup-perl@v1
+        with:
+          perl-version: '5.40'
+          install-modules-with: cpanm
+          install-modules-args: --notest --with-develop
+          enable-modules-cache: true
+
+      - name: Run tests with coverage, including POD and MANIFEST checks
+        env:
+          RELEASE_TESTING: 1
+          # Propagates into the bin/melm subprocesses started by the CLI tests
+          PERL5OPT: -MDevel::Cover=-silent,1,-select,^(lib|bin)/,-ignore,^t/
+        run: prove -lr t
+
+      - name: Upload coverage to Coveralls
+        env:
+          # Devel::Cover::Report::Coveralls accepts the workflow token on GitHub Actions
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: cover -report coveralls

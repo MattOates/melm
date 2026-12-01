@@ -1,6 +1,7 @@
 .elm.dat
-.travis.yml
+.github/workflows/ci.yml
 bin/melm
+Build.PL
 CHANGES.md
 cpanfile
 ignore.txt
