@@ -1,8 +1,15 @@
-requires 'LWP::UserAgent', '6.15';
-requires 'BioPerl';
+# Keep in sync with Build.PL
+requires 'perl', '5.020';
+requires 'BioPerl', '1.7.2';
 requires 'Class::Tiny', '1.004';
-
+requires 'LWP::UserAgent', '6.15';
 requires 'Pod::Usage', '1.69';
+recommends 'LWP::Protocol::https', '6.06';
+
+on 'configure' => sub {
+  requires 'Module::Build', '0.4004';
+  requires 'Software::License', '0.103010';
+};
 
 on 'test' => sub {
   requires 'Test::More', '0.96';

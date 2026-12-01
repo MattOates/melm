@@ -10,7 +10,8 @@
    * Fixed the ELM library being downloaded twice on first run with --update (and with --update -g on an old cache)
    * ELM cache is now written atomically, as sorted plain ASCII; version lines with CRLF endings are parsed correctly
    * Faster assignment: regexes compiled once, false positive lookups cached per class, GO/organism filters checked once per class instead of per match, cheaper motif scoring
-   * Replaced Travis CI with GitHub Actions (Perl 5.20-5.40 on Linux, plus macOS), coverage via Coveralls
+   * Replaced Travis CI with GitHub Actions (Perl 5.20-5.42 on Linux, plus macOS), coverage via Coveralls, and a job that builds and tests the CPAN distribution
+   * Build.PL is now the single build file: AGPL-3 license (was wrongly LGPL-3), Perl 5.20 minimum, no author tooling forced on users; removed the stale Makefile.PL
 
 ###2019-05-17
    * Updated timeout so that downloads from ELM.eu.org are more likely to succeed.

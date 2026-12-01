@@ -12,4 +12,8 @@ my $min_tcm = 0.9;
 eval "use Test::CheckManifest $min_tcm";
 plan skip_all => "Test::CheckManifest $min_tcm required" if $@;
 
-ok_manifest({filter => [qr/\.git/, qr/cover_db/]});
+# Ignore VCS files, coverage output and local Module::Build artifacts
+ok_manifest({filter => [
+    qr/\.git/, qr/cover_db/,
+    qr{/_build/}, qr{/blib/}, qr{/Build(?:\.bat)?$}, qr{/MYMETA\.}, qr{/ELM-[^/]*$},
+]});
