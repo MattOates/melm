@@ -291,18 +291,20 @@ if ($upgrade) {
     exit;
 }
 
-if ($elm->go_filter and not $elm->library->go_terms_version) {
-    say STDERR "You're trying to use a GO filter with no cached GO data, trying to update to fetch GO data";
-    $elm->library->update();
-    if (not $elm->library->go_terms_version) {
-        say STDERR "Something appears to have failed with fetching GO data. Cannot proceed.";
-        exit;
-    }
+#Loading the library auto-fetches it on first use, update() only downloads
+#once per run so asking for --update at the same time doesn't fetch twice
+my $library = $elm->library;
+if ($update) {
+    $library->update();
 }
 
-#Update the ELM classes file and populate elms
-if ($update or not $elm->library->exists) {
-    $elm->library->update();
+if ($elm->go_filter and not $library->go_terms_version) {
+    say STDERR "You're trying to use a GO filter with no cached GO data, trying to update to fetch GO data";
+    $library->update();
+    if (not $library->go_terms_version) {
+        say STDERR "Something appears to have failed with fetching GO data. Cannot proceed.";
+        exit 1;
+    }
 }
 
 #Dump out the ELM classes cache

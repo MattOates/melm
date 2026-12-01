@@ -17,7 +17,7 @@ use autodie;
 no warnings 'experimental::signatures';
 use feature 'signatures';
 
-use ELM::Utils 'get_www';
+use ELM::Utils qw(get_www replace_file);
 
 use Cwd qw/abs_path/;
 use Data::Dumper;
@@ -28,7 +28,8 @@ use Class::Tiny qw(
     elms
     go_terms_version
     classes_version
-    instances_version),{
+    instances_version
+    updated),{
     elm_lib_path => sub { $ENV{HOME} . '/.elm.dat' }
 };
 
@@ -82,7 +83,7 @@ sub load_elm_classes($self) {
         if ($go_terms_version) {
             $self->go_terms_version($go_terms_version);
         } else {
-            say STDERR "Local cache did not contain GO terms, you might want to update to v1.4.3"
+            say STDERR "Local ELM cache has no GO term data, run `melm --update` to fetch it"
         }
     } else {
         say STDERR "Could not find an ELM library at " . $self->elm_lib_path . " so auto-fetching a fresh one for the first time";
@@ -92,17 +93,25 @@ sub load_elm_classes($self) {
 
 =head2 update
 
-Update the ELM definitions from elm.eu.org
+Update the ELM definitions from elm.eu.org. The library is only downloaded
+once per process: if it has already been fetched (for example automatically
+because there was no local cache) calling this again does nothing unless
+C<< force => 1 >> is given. The cache file is replaced atomically, so a
+failed download never leaves a truncated library behind.
 
 =cut
-sub update($self) {
+sub update($self, %opt) {
+    return if $self->updated and not $opt{force};
     say STDERR "Updating ELM classes file " . $self->elm_lib_path;
     $self->_update_elm_classes();
     $self->_update_elm_instances();
     $self->_update_go_terms();
-    open my $elm_fh,'>', $self->elm_lib_path;
-    say $elm_fh Dumper([$self->classes_version, $self->instances_version, $self->elms, $self->go_terms_version]);
-    close $elm_fh;
+    local $Data::Dumper::Sortkeys = 1; #Stable output so cache diffs are meaningful
+    local $Data::Dumper::Useqq = 1;    #Escape non-ASCII so the cache is plain ASCII
+    replace_file($self->elm_lib_path, Dumper([$self->classes_version, $self->instances_version, $self->elms, $self->go_terms_version]));
+    my $backup = $self->elm_lib_path . '.bak';
+    unlink $backup if -e $backup;
+    $self->updated(1);
 }
 
 =head2 list_classes
@@ -147,6 +156,7 @@ sub _update_elm_classes($self) {
     #Accession ELMIdentifier FunctionalSiteName Description Regex Probability #Instances #Instances_in_PDB
     #ELME000080"    "TRG_PEX_1" "Wxxx[FY] motifs present in N-terminal half of Pex5 bind to Pex13 and Pex14 at peroxisomal and glycosomal membranes to facilitate entrance of PTS1 cargo proteins into the organellar lumen. =>"W...[FY] =>"0.000222625 =>"27"  "1"
     foreach my $record (split /\n/, $class_tsv) {
+        $record =~ s/\r//g;
         (undef,$classes_version) = split /: /, $record if ($record =~ /^#ELM_Classes_Download_Version/);
         next if $record =~ /^(#|"Accession)/; #Ignore the header
         $record =~ s/"//g;
@@ -183,10 +193,10 @@ sub _update_elm_instances($self) {
     #Accession, ELMType, ELMIdentifier, ProteinName, Primary_Acc, Accessions, Start, End, References, Methods, InstanceLogic, PDB, Organism
     #"ELMI000471"   "LIG"   "LIG_SH2_SRC"   "SRC_HUMAN" "P12931"    "P12931 E1P5V4 Q76P87 Q86VB9 Q9H5A8"    "530"   "533"   "10360179"  "x-ray crystallography" "true positive" ""  "Homo sapiens"
     foreach my $record (split /\n/, $instances_tsv) {
+        $record =~ s/\r//g;
         (undef, $instances_version) = split /: /, $record if ($record =~ /^#ELM_Instance_Download_Version/);
         next if $record =~ /^(#|"Accession)/; #Ignore the header
         $record =~ s/"//g;
-        $record =~ s/\r//g;
         my ($elm_id, $type, $elm_name, $protein_name, $up_id, $alt_up_id, $start, $end, $references, $methods, $logic, $pdb, $organism) = split /\t/, $record;
         my $seq = substr( $uniprot_sequences{$up_id}, $start-1, 1+$end-$start );
         push @{$self->elms->{$elm_name}{instances}}, {accession => $elm_id, id => $up_id, start => $start, end => $end, logic => $instance_logic{$logic}, seq => $seq, organism => $organism};
@@ -201,10 +211,10 @@ sub _update_go_terms($self) {
     my $go_term_tsv = get_www('http://elm.eu.org/goterms.tsv');
 
     foreach my $record (split /\n/, $go_term_tsv) {
+        $record =~ s/\r//g;
         (undef, $go_terms_version) = split /: /, $record if ($record =~ /^#ELM_GOTERMs_Download_Version/);
         next if $record =~ /^(#|"ELM)/; #Ignore the header
         $record =~ s/"//g;
-        $record =~ s/\r//g;
         my ($elm_name, $go_id, $go_term) = split /\t/, $record;
         $go_id =~ s/^GO://;
         push @{$self->elms->{$elm_name}{go_terms}}, {go_id => $go_id, go_term => $go_term};

@@ -23,6 +23,8 @@ t/04-anchor.t
 t/05-utils.t
 t/06-cli.t
 t/07-caching.t
+t/08-update.t
+t/lib/MockELMServer.pm
 t/lib/TestELM.pm
 t/manifest.t
 t/pod-coverage.t
