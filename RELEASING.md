@@ -46,7 +46,7 @@ or the `CHANGES.md` section is missing or still marked unreleased.
 
 ## Building the single-file melm locally
 
-    cpanm App::FatPacker
+    cpanm App::FatPacker local::lib   # local::lib provides lib::core::only
     dev/build-fatpack.sh            # writes .fatpack/melm
 
 It installs dependencies into `.fatpack/local`, traces the modules melm

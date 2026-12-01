@@ -5,9 +5,15 @@
 #
 #   dev/build-fatpack.sh [OUTPUT]        (default: .fatpack/melm)
 #
-# Needs cpanm, App::FatPacker and python3. Build with the oldest supported
-# Perl (5.20) so the bundle doesn't rely on anything newer.
+# Needs cpanm, App::FatPacker, local::lib (for lib::core::only) and python3.
+# Build with the oldest supported Perl (5.20) so the bundle doesn't rely on
+# anything newer.
 set -euo pipefail
+
+for module in App::FatPacker lib::core::only; do
+    perl -M"$module" -e 1 2>/dev/null \
+        || { echo "ERROR: $module is needed: cpanm App::FatPacker local::lib" >&2; exit 1; }
+done
 
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"

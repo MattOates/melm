@@ -26,8 +26,9 @@ jobs:
         with:
           perl-version: '5.20'
 
-      - name: Install App::FatPacker
-        run: cpanm --notest --quiet App::FatPacker
+      # local::lib provides lib::core::only, used to smoke test with only core Perl
+      - name: Install App::FatPacker and local::lib
+        run: cpanm --notest --quiet App::FatPacker local::lib
 
       - name: Cache bundled dependencies
         uses: actions/cache@v4
@@ -64,9 +65,9 @@ jobs:
         with:
           perl-version: ${{ matrix.perl }}
 
-      # Only for lib::core::only, which hides everything but core Perl
-      - name: Install App::FatPacker
-        run: cpanm --notest --quiet App::FatPacker
+      # Only for lib::core::only (from local::lib), which hides everything but core Perl
+      - name: Install local::lib
+        run: cpanm --notest --quiet local::lib
 
       - uses: actions/download-artifact@v4
         with:
