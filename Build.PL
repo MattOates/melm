@@ -22,13 +22,14 @@ my $builder = Module::Build->new(
         'BioPerl'        => '1.7.2',
         'Class::Tiny'    => '1.004',
         'JSON::PP'       => '2.27',
-        'LWP::UserAgent' => '6.15',
+        'HTTP::Tiny'     => '0.043',
         'Pod::Usage'     => '1.69',
     },
     recommends          => {
         # ~50x faster loading of the ELM library cache than core JSON::PP
         'Cpanel::JSON::XS'     => '4.0',
-        'LWP::Protocol::https' => '6.06',
+        # HTTPS, e.g. melm --upgrade from GitHub
+        'IO::Socket::SSL'      => '1.42',
     },
     # Author tooling (POD and coverage) lives in the cpanfile develop phase
     test_requires       => {

@@ -33,3 +33,6 @@ fatlib/
 
 # CPAN dependencies installed into the checkout (e.g. by CI or carton)
 local/
+
+# Fatpack release build (dev/build-fatpack.sh)
+.fatpack/

@@ -1,0 +1,78 @@
+name: Fatpack
+
+# Builds the single-file melm attached to releases and smoke tests it with
+# only core Perl available. Called by CI (every pull request) and Release;
+# can also be run by hand to get a build to try out.
+on:
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build single-file melm
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system libraries
+        run: sudo apt-get update && sudo apt-get install -y libxml2-dev libexpat1-dev libdb-dev
+
+      # Build on the oldest supported Perl so the bundle doesn't depend on anything newer
+      - uses: shogo82148/actions-setup-perl@v1
+        with:
+          perl-version: '5.20'
+
+      # local::lib provides lib::core::only, used to smoke test with only core Perl
+      - name: Install App::FatPacker and local::lib
+        run: cpanm --notest --quiet App::FatPacker local::lib
+
+      - name: Cache bundled dependencies
+        uses: actions/cache@v4
+        with:
+          path: .fatpack/local
+          key: fatpack-${{ runner.os }}-perl5.20-${{ hashFiles('cpanfile') }}
+
+      - name: Build and smoke test
+        run: dev/build-fatpack.sh .fatpack/melm
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: melm-fatpack
+          path: .fatpack/melm
+          if-no-files-found: error
+
+  smoke:
+    name: Smoke test on Perl ${{ matrix.perl }} (${{ matrix.os }})
+    needs: build
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest]
+        perl: ['5.20', '5.42']
+        include:
+          - os: macos-latest
+            perl: '5.42'
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: shogo82148/actions-setup-perl@v1
+        with:
+          perl-version: ${{ matrix.perl }}
+
+      # Only for lib::core::only (from local::lib), which hides everything but core Perl
+      - name: Install local::lib
+        run: cpanm --notest --quiet local::lib
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: melm-fatpack
+          path: fatpack
+
+      - name: Download, mask and assign with only core Perl
+        run: dev/exercise-melm.sh perl -Mlib::core::only fatpack/melm

@@ -79,6 +79,10 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: cover -report coveralls
 
+  fatpack:
+    # The single-file melm attached to releases, smoke tested with only core Perl
+    uses: ./.github/workflows/fatpack.yml
+
   dist:
     name: Build and test the CPAN distribution
     runs-on: ubuntu-latest

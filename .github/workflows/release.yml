@@ -1,0 +1,96 @@
+name: Release
+
+# Pushing a version tag (e.g. v1.4.4) checks the version and changelog,
+# builds and smoke tests the single-file melm and the CPAN distribution,
+# then publishes a GitHub release with them attached. See RELEASING.md.
+on:
+  push:
+    tags: ['v*.*.*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  check:
+    name: Check version and changelog
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tag matches the code and CHANGES.md is ready
+        run: dev/release-notes.sh "$GITHUB_REF_NAME"
+
+  fatpack:
+    needs: check
+    uses: ./.github/workflows/fatpack.yml
+
+  dist:
+    name: Build CPAN distribution
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system libraries
+        run: sudo apt-get update && sudo apt-get install -y libxml2-dev libexpat1-dev libdb-dev
+
+      - uses: shogo82148/actions-setup-perl@v1
+        with:
+          perl-version: '5.42'
+          install-modules-with: cpanm
+          install-modules-args: --notest --with-configure
+          enable-modules-cache: true
+
+      - name: Build and test the distribution
+        run: |
+          perl Build.PL
+          ./Build
+          ./Build disttest
+          ./Build dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cpan-dist
+          path: ELM-*.tar.gz
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub release
+    needs: [fatpack, dist]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Prepare release assets
+        run: |
+          mkdir assets
+          cp artifacts/melm-fatpack/melm assets/melm
+          cp artifacts/cpan-dist/ELM-*.tar.gz assets/
+          # Snapshot of the bundled ELM library, for when elm.eu.org is unreachable:
+          # save it as ~/.elm.json
+          cp .elm.json assets/elm.json
+          (cd assets && sha256sum * > SHA256SUMS)
+          cat assets/SHA256SUMS
+
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="$GITHUB_REF_NAME"
+          # vMAJOR.MINOR.PATCH: MAJOR.MINOR is the ELM release tracked, PATCH counts melm releases
+          IFS=. read -r major minor patch <<< "${tag#v}"
+          dev/release-notes.sh "$tag" > notes.md
+          gh release create "$tag" assets/* \
+            --title "ELM $major.$minor maintenance release $patch" \
+            --notes-file notes.md \
+            --verify-tag

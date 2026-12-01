@@ -36,6 +36,10 @@ use Class::Tiny qw(
     elm_lib_path    => sub { $ENV{HOME} . '/.elm.json' },
     #Pre JSON cache location, converted automatically on first use
     legacy_lib_path => sub { $ENV{HOME} . '/.elm.dat' },
+    #Where to download ELM data from, MELM_ELM_URL overrides it (mirrors, testing)
+    #Plain HTTP on purpose: elm.eu.org's TLS certificate expired in 2021, so HTTPS
+    #fails verification. Switch the default back to https once ELM renews it.
+    elm_base_url    => sub { ($ENV{MELM_ELM_URL} // 'http://elm.eu.org') =~ s{/+\z}{}r },
 };
 
 =head1 SYNOPSIS
@@ -66,6 +70,12 @@ Path of the JSON library cache, F<~/.elm.json> by default.
 
 Path of a pre-JSON F<.elm.dat> cache to convert if there is no JSON cache,
 F<~/.elm.dat> by default. Pass C<undef> to disable conversion.
+
+=item elm_base_url
+
+Base URL that ELM data is downloaded from. Defaults to the
+C<MELM_ELM_URL> environment variable if set, otherwise
+C<http://elm.eu.org>. Useful for a local mirror or for testing.
 
 =back
 
@@ -249,9 +259,7 @@ sub list_instances($self) {
 sub _update_elm_classes($self) {
     my $classes_version;
     $self->elms({}); #Wipe out existing elms
-    #Plain HTTP on purpose: elm.eu.org's TLS certificate expired in 2021, so HTTPS
-    #fails verification. Switch these URLs back to https once ELM renews it.
-    my $class_tsv = get_www('http://elm.eu.org/elms/elms_index.tsv');
+    my $class_tsv = get_www($self->elm_base_url . '/elms/elms_index.tsv');
     #Each record looks like:
     #Pre 1.4
     #Accession  ELMIdentifier   Description Regex   Probability #Instances  #Instances_in_PDB
@@ -274,7 +282,7 @@ sub _update_elm_classes($self) {
 #Get the sequence for an instance from ELM
 sub _get_instance_seqs($self) {
     say STDERR "Downloading instance protein sequences from ELM.";
-    my $fasta = get_www("http://elm.eu.org/instances.fasta?q=*");
+    my $fasta = get_www($self->elm_base_url . '/instances.fasta?q=*');
     my %sequences;
     #Hard assumption, ELM gives out sequences as a single line (appears true)
     foreach my $record (split />/, $fasta) {
@@ -290,7 +298,7 @@ sub _get_instance_seqs($self) {
 sub _update_elm_instances($self) {
     my $instances_version;
     my %instance_logic = ('false positive' => 'FP','true negative' => 'TN','true positive', => 'TP', 'unknown' => 'U');
-    my $instances_tsv = get_www('http://elm.eu.org/instances.tsv?q=*');
+    my $instances_tsv = get_www($self->elm_base_url . '/instances.tsv?q=*');
     my %uniprot_sequences = $self->_get_instance_seqs();
     #Each record looks like:
     #Accession, ELMType, ELMIdentifier, ProteinName, Primary_Acc, Accessions, Start, End, References, Methods, InstanceLogic, PDB, Organism
@@ -311,7 +319,7 @@ sub _update_elm_instances($self) {
 #Refresh the cached GO term data
 sub _update_go_terms($self) {
     my $go_terms_version;
-    my $go_term_tsv = get_www('http://elm.eu.org/goterms.tsv');
+    my $go_term_tsv = get_www($self->elm_base_url . '/goterms.tsv');
 
     foreach my $record (split /\n/, $go_term_tsv) {
         $record =~ s/\r//g;

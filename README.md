@@ -1,7 +1,7 @@
 mELM [![GitHub version](https://badge.fury.io/gh/MattOates%2Fmelm.svg)](https://badge.fury.io/gh/MattOates%2Fmelm)[![CI](https://github.com/MattOates/melm/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/MattOates/melm/actions/workflows/ci.yml)[![Coverage Status](https://coveralls.io/repos/github/MattOates/melm/badge.svg?branch=master)](https://coveralls.io/github/MattOates/melm?branch=master)
 ==================
 
-[⬇️ Download latest release v1.4.3](https://github.com/MattOates/melm/releases/download/v1.4.3/melm)
+[⬇️ Download the latest release](https://github.com/MattOates/melm/releases/latest/download/melm) (a single file, just needs Perl 5.20+)
 
 mELM is a tool for masking or assigning Eukaryotic Linear Motifs to protein sequences. Both TSV/GFF3 output or FASTA is possible. 
 Essentially the tool is a CLI to the ELM.eu.org online resource with additional tools for dealing with short motif assignment within disordered regions.
