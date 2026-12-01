@@ -22,7 +22,8 @@ our @EXPORT_OK = qw(get_www replace_file);
 
 use File::Copy qw(copy);
 
-use LWP::UserAgent;
+use HTTP::Tiny;
+use Encode ();
 
 =head1 SYNOPSIS
 
@@ -32,33 +33,32 @@ This module exports common helper functions
 
 =head2 get_www
 
-Get the source of a webpage
+Fetch a URL and return its body as decoded text, dying on failure.
+Uses HTTP::Tiny, which ships with Perl, so downloading needs no extra
+modules (and the single-file release needs no bundled HTTP stack).
+HTTPS additionally needs IO::Socket::SSL and Net::SSLeay.
 
 =cut
 sub get_www($url) {
-    if (not eval { require LWP::UserAgent }) {
-        say STDERR "On first execution and when updating melm requires your Perl installation to have LWP::UserAgent to contact ELM servers for data.";
-        say STDERR "You might be able to install this module using `cpanm -i LWP::UserAgent`.";
-        say STDERR "Another alternative is to download the latest ELM data from the melm repository at: https://raw.githubusercontent.com/MattOates/melm/master/.elm.json";
-        say STDERR "Place the .elm.json file into your home directory: /Users/username (OSX), /home/username (Linux) or C:\\Users\\username (Windows)";
+    if ($url =~ /^https:/i and not eval { require IO::Socket::SSL; require Net::SSLeay; 1 }) {
+        say STDERR "Sorry $url requires HTTPS support and your Perl does not have IO::Socket::SSL and Net::SSLeay installed.";
+        say STDERR 'Try `cpanm IO::Socket::SSL` to install them.';
         exit 1;
     }
-    if ($url =~ /^https/ and not eval { require LWP::Protocol::https }) {
-        say STDERR "Sorry $url requires HTTPS support and your Perl does not have LWP::Protocol::https installed.";
-        say STDERR 'Try `cpanm -i LWP::Protocol::https` to install this module.';
-        say STDERR 'If you are running this code from an official release distribution please raise a GitHub issue.';
-        exit 1;
+    my $http = HTTP::Tiny->new(
+        timeout => 600, # Wait up to 10 minutes, ELM can be very slow to respond
+        agent   => "melm/$ELM::Utils::VERSION ",
+    );
+    my $response = $http->get($url);
+    unless ($response->{success}) {
+        my $detail = $response->{status} == 599 ? ": $response->{content}" : '';
+        $detail =~ s/\s+\z//;
+        die "Failed whilst contacting $url: $response->{status} $response->{reason}$detail\n"
+          . "If ELM can't be reached, download https://raw.githubusercontent.com/MattOates/melm/master/.elm.json and save it as ~/.elm.json\n";
     }
-    #Decided to localise this and just handle checking for deps properly
-    my $ua = LWP::UserAgent->new;
-    $ua->timeout(600); # Wait at least 10 minutes, ELM can be very slow to respond
-
-    my $response = $ua->get($url);
-    if ($response->is_success) {
-       return $response->decoded_content;
-    } else {
-        die "Failed whilst contacting $url: " . $response->status_line;
-    }
+    my ($charset) = ($response->{headers}{'content-type'} // '') =~ /charset\s*=\s*["']?([\w.:-]+)/i;
+    $charset = 'UTF-8' unless $charset and Encode::find_encoding($charset);
+    return Encode::decode($charset, $response->{content});
 }
 
 =head2 replace_file

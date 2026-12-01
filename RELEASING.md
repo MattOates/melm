@@ -13,7 +13,7 @@ a GitHub release with:
 
 | Asset | What it is |
 |---|---|
-| `melm` | Single-file melm: `bin/melm` with `lib/` and every CPAN dependency (BioPerl, LWP, ...) fatpacked in. Runs with only core Perl 5.20+. This is what the README links to and what `melm --upgrade` downloads. |
+| `melm` | Single-file melm: `bin/melm` with `lib/` and every CPAN dependency (BioPerl, Class::Tiny, ...) fatpacked in. Runs with only core Perl 5.20+ (downloads use core HTTP::Tiny). This is what the README links to and what `melm --upgrade` downloads. |
 | `ELM-vX.Y.Z.tar.gz` | The CPAN distribution, built with `Build.PL`. |
 | `elm.json` | Snapshot of the bundled ELM library. Save as `~/.elm.json` if elm.eu.org can't be reached. |
 | `SHA256SUMS` | Checksums of the above. |

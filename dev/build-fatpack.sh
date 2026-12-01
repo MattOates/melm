@@ -31,6 +31,13 @@ echo "==> Tracing modules loaded at run time (download, list, mask, assign)"
 dev/exercise-melm.sh perl -I"$root/dev/lib" -MMelmRuntimeTrace="$work/trace" "$root/bin/melm" > /dev/null
 sort -u -o "$work/trace" "$work/trace"
 
+# Compiled (XS) modules that are only used when available and have a core
+# Perl fallback, so they are left out of the bundle:
+#   Clone - BioPerl's Bio::Root::Root falls back to core Storable
+optional_xs='^(Clone)\.pm$'
+grep -Ev "$optional_xs" "$work/trace" > "$work/trace.bundle" || true
+mv "$work/trace.bundle" "$work/trace"
+
 echo "==> Collecting distributions"
 # Whole distributions are bundled, as in earlier releases, so e.g. every
 # BioPerl sequence format reader is available, not just FASTA.
