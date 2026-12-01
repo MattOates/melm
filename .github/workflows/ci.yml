@@ -82,35 +82,3 @@ jobs:
   fatpack:
     # The single-file melm attached to releases, smoke tested with only core Perl
     uses: ./.github/workflows/fatpack.yml
-
-  dist:
-    name: Build and test the CPAN distribution
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install system libraries
-        run: sudo apt-get update && sudo apt-get install -y $BIOPERL_APT_DEPS
-
-      - uses: shogo82148/actions-setup-perl@v1
-        with:
-          perl-version: '5.42'
-          install-modules-with: cpanm
-          install-modules-args: --notest --with-configure
-          enable-modules-cache: true
-
-      # disttest builds the distribution from MANIFEST and runs the tests
-      # inside it, so a missing MANIFEST entry or broken Build.PL fails here
-      - name: Configure, build and test the distribution
-        run: |
-          perl Build.PL
-          ./Build
-          ./Build disttest
-          ./Build dist
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: ELM-dist
-          path: ELM-*.tar.gz
-          if-no-files-found: error

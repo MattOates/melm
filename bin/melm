@@ -1,5 +1,7 @@
 #!/usr/bin/env perl
 use utf8;
+=encoding UTF-8
+
 =head1 NAME
 
 I<melm> - mELM masking of assigned ELM motifs

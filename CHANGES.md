@@ -9,7 +9,7 @@
    * Added unit and CLI tests
    * Fixed the ELM library being downloaded twice on first run with --update (and with --update -g on an old cache)
    * ELM::Library->new no longer downloads; use fetch_if_missing() or update(). ELM->new still fetches a missing library on first use
-   * Release pipeline: pushing a version tag builds the single-file (fatpacked) melm, smoke tests it with only core Perl (including downloading ELM data, which the v1.4.3 file could not do as Net::HTTP was not bundled), and publishes it with the CPAN tarball, an ELM library snapshot and checksums. See RELEASING.md
+   * Release pipeline: pushing a version tag builds the single-file (fatpacked) melm, smoke tests it with only core Perl (including downloading ELM data, which the v1.4.3 file could not do as Net::HTTP was not bundled), and publishes it with an ELM library snapshot and checksums. See RELEASING.md
    * Downloads use core Perl's HTTP::Tiny instead of LWP, so melm no longer depends on LWP (modern LWP needs compiled modules and can't be bundled into the single-file release)
    * --upgrade now downloads the latest release's single-file melm instead of bin/melm from master; MELM_ELM_URL can point downloads at an ELM mirror
    * Tidied the object model: ELM::Anchor uses a plain Class::Tiny default instead of a hand written accessor, checks its data path exists, and attributes are documented
@@ -17,7 +17,7 @@
    * Bundled ELM library refreshed from the 2026-12-01 ELM download: 353 classes, 4277 instances, and now GO terms (was the 2016 snapshot with 251 classes and no GO data)
    * ELM library cache is now JSON (~/.elm.json, bundled as .elm.json) instead of Perl code loaded with eval (~/.elm.dat). An existing ~/.elm.dat is converted automatically on first run without executing it. Loading is ~20x faster with Cpanel::JSON::XS installed
    * Faster assignment: regexes compiled once, false positive lookups cached per class, GO/organism filters checked once per class instead of per match, cheaper motif scoring
-   * Replaced Travis CI with GitHub Actions (Perl 5.20-5.42 on Linux, plus macOS), coverage via Coveralls, and a job that builds and tests the CPAN distribution
+   * Replaced Travis CI with GitHub Actions (Perl 5.20-5.42 on Linux, plus macOS), with coverage via Coveralls
    * Build.PL is now the single build file: AGPL-3 license (was wrongly LGPL-3), Perl 5.20 minimum, no author tooling forced on users; removed the stale Makefile.PL
 
 ###2019-05-17
