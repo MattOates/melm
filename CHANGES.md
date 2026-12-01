@@ -1,4 +1,4 @@
-###v1.4.4 (unreleased)
+###v1.4.4 (2026-12-01)
    * Fixed ANCHOR MoRF/disorder filtering (-M/-D), which crashed; ANCHOR now runs once per sequence instead of once per ELM class
    * Fixed --logic-filter overwriting instance data and excluding true positive matches
    * Fixed -o clashing with -g, and short flags differing only by case (-d/-D, -m/-M, -c/-C, -u/-U, -g/-G) being confused
