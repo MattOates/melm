@@ -22,9 +22,10 @@ my $builder = Module::Build->new(
         'BioPerl'        => '1.7.2',
         'Class::Tiny'    => '1.004',
         'LWP::UserAgent' => '6.15',
-        # All ELM downloads use HTTPS
-        'LWP::Protocol::https' => '6.06',
         'Pod::Usage'     => '1.69',
+    },
+    recommends          => {
+        'LWP::Protocol::https' => '6.06',
     },
     # Author tooling (POD and coverage) lives in the cpanfile develop phase
     test_requires       => {

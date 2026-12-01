@@ -4,7 +4,7 @@ requires 'BioPerl', '1.7.2';
 requires 'Class::Tiny', '1.004';
 requires 'LWP::UserAgent', '6.15';
 requires 'Pod::Usage', '1.69';
-requires 'LWP::Protocol::https', '6.06'; # all ELM downloads use HTTPS
+recommends 'LWP::Protocol::https', '6.06';
 
 on 'configure' => sub {
   requires 'Module::Build', '0.4004';

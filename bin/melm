@@ -52,7 +52,7 @@ I<melm> - mELM masking of assigned ELM motifs
 
 =head1 DESCRIPTION
 
-mELM lets you get Eukaryotic Linear Motif assignments to protein sequences. The script automatically downloads the latest ELM library for you from https://elm.eu.org when you first use it.
+mELM lets you get Eukaryotic Linear Motif assignments to protein sequences. The script automatically downloads the latest ELM library for you from http://elm.eu.org when you first use it.
 
 Please make sure to cite the original ELM authors when using mELM results:
     Holger Dinkel, Kim Van Roey, Sushama Michael, Norman E. Davey, 
