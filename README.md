@@ -1,4 +1,4 @@
-mELM [![GitHub version](https://badge.fury.io/gh/MattOates%2Fmelm.svg)](https://badge.fury.io/gh/MattOates%2Fmelm)[![Build Status](https://travis-ci.com/MattOates/melm.svg?branch=master)](https://travis-ci.com/MattOates/melm)[![Coverage Status](https://coveralls.io/repos/github/MattOates/melm/badge.svg?branch=master)](https://coveralls.io/github/MattOates/melm?branch=master)
+mELM [![GitHub version](https://badge.fury.io/gh/MattOates%2Fmelm.svg)](https://badge.fury.io/gh/MattOates%2Fmelm)[![CI](https://github.com/MattOates/melm/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/MattOates/melm/actions/workflows/ci.yml)[![Coverage Status](https://coveralls.io/repos/github/MattOates/melm/badge.svg?branch=master)](https://coveralls.io/github/MattOates/melm?branch=master)
 ==================
 
 [⬇️ Download latest release v1.4.3](https://github.com/MattOates/melm/releases/download/v1.4.3/melm)
@@ -85,7 +85,7 @@ Soft mask regions of a protein that do not contain any plausible ELM motifs
 
 Soft mask all regions of a protein that contain less than two linear motif classes, accounting for known false positives
 
-           melm --num-motifs=2 --logic-filter human_proteins.fa > human_proteins_motif_rich.fa
+           melm --num-elms=2 --logic-filter human_proteins.fa > human_proteins_motif_rich.fa
 
 Mask all PTM sites with 'X' in a set of seqences
 

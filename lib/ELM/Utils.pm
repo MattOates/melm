@@ -1,4 +1,4 @@
-package ELM::Utils v1.4.3;
+package ELM::Utils v1.4.4;
 require Exporter;
 =encoding UTF-8
 =head1 NAME
@@ -7,7 +7,7 @@ ELM::Utils - Common helper functions
 
 =head1 VERSION
 
-Version v1.4.3
+Version v1.4.4
 
 =cut
 
@@ -18,7 +18,9 @@ no warnings 'experimental::signatures';
 use feature 'signatures';
 
 our @ISA = qw(Exporter);
-our @EXPORT_OK = qw(get_www);
+our @EXPORT_OK = qw(get_www replace_file);
+
+use File::Copy qw(copy);
 
 use LWP::UserAgent;
 
@@ -37,12 +39,12 @@ sub get_www($url) {
     if (not eval { require LWP::UserAgent }) {
         say STDERR "On first execution and when updating melm requires your Perl installation to have LWP::UserAgent to contact ELM servers for data.";
         say STDERR "You might be able to install this module using `cpanm -i LWP::UserAgent`.";
-        say STDERR "Another alternative is to download the latest ELM data from the melm repository at: https://raw.githubusercontent.com/MattOates/melm/master/.elm.dat";
-        say STDERR "Place the .elm.dat file into your home directory: /Users/username (OSX), /home/username (Linux) or C:\\Users\\username (Windows)";
+        say STDERR "Another alternative is to download the latest ELM data from the melm repository at: https://raw.githubusercontent.com/MattOates/melm/master/.elm.json";
+        say STDERR "Place the .elm.json file into your home directory: /Users/username (OSX), /home/username (Linux) or C:\\Users\\username (Windows)";
         exit 1;
     }
     if ($url =~ /^https/ and not eval { require LWP::Protocol::https }) {
-        say STDERR 'Sorry $url requires HTTPS support and your Perl does not have LWP::Protocol::https installed.';
+        say STDERR "Sorry $url requires HTTPS support and your Perl does not have LWP::Protocol::https installed.";
         say STDERR 'Try `cpanm -i LWP::Protocol::https` to install this module.';
         say STDERR 'If you are running this code from an official release distribution please raise a GitHub issue.';
         exit 1;
@@ -57,6 +59,29 @@ sub get_www($url) {
     } else {
         die "Failed whilst contacting $url: " . $response->status_line;
     }
+}
+
+=head2 replace_file
+
+Safely replace the contents of a file. The new content is written to a
+temporary file alongside the target, the original is copied to C<$path.bak>,
+and the temporary file is then renamed over the original. File permissions
+of the original are preserved. Returns the path of the backup.
+
+=cut
+sub replace_file($path, $content) {
+    my $tmp = "$path.new.$$";
+    my $mode = (stat $path)[2];
+    open my $fh, '>:encoding(UTF-8)', $tmp or die "Could not open $tmp for writing: $!";
+    print $fh $content or die "Could not write to $tmp: $!";
+    close $fh or die "Could not close $tmp: $!";
+    chmod $mode & 07777, $tmp if defined $mode;
+    my $backup = "$path.bak";
+    if (-e $path) {
+        copy($path, $backup) or do { unlink $tmp; die "Could not back up $path to $backup: $!" };
+    }
+    rename $tmp, $path or do { unlink $tmp; die "Could not replace $path: $!" };
+    return $backup;
 }
 
 =head1 AUTHOR

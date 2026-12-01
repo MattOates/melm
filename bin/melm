@@ -6,7 +6,7 @@ I<melm> - mELM masking of assigned ELM motifs
 
 =head1 USAGE
 
- melm [h,v,u,U,c,i,a,G,E,X,m,n,C,P,l,t,M,D,d] <SEQ FILES...>
+ melm [h,v,u,U,c,i,a,G,E,X,m,n,C,P,l,t,M,D,d,g,o] <SEQ FILES...>
     -h, --help
         this message
     -v, --verbose
@@ -83,7 +83,7 @@ Soft mask regions of a protein that do not contain any plausible ELM motifs
 
 Soft mask all regions of a protein that contain less than two linear motif classes, accounting for known false positives
 
-    melm --num-motifs=2 --logic-filter human_proteins.fa > human_proteins_motif_rich.fa
+    melm --num-elms=2 --logic-filter human_proteins.fa > human_proteins_motif_rich.fa
 
 Mask all PTM sites with 'X' in a set of seqences
 
@@ -128,6 +128,10 @@ B<Matt Oates> - I<mattoates@gmail.com>
     along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 =head1 EDIT HISTORY
+
+2026-12-01
+   * v1.4.4: bug fixes (ANCHOR filters, logic filter, option parsing, overlapping motifs), speedups,
+     JSON library cache, refreshed bundled ELM data with GO terms. See CHANGES.md
 
 2022-06-10
    * Added GO data support and bumped the version for release
@@ -179,6 +183,7 @@ use autodie;
 use feature 'say';
 
 #Core Deps
+use Cwd qw/abs_path/;
 use List::Util qw/min max sum/;
 use Getopt::Long;
 use Pod::Usage;
@@ -186,10 +191,10 @@ use Pod::Usage;
 #Non Core Deps
 use Bio::SeqIO;
 use ELM;
-use ELM::Utils 'get_www';
+use ELM::Utils qw(get_www replace_file);
 
 #Current version of the script
-our $VERSION = "v1.4.3";
+our $VERSION = "v1.4.4";
 
 #User options
 my $help;
@@ -216,7 +221,9 @@ my $anchor_datapath;
 my $go_filter;
 my $organism_filter;
 
-#Flags used h,v,u,U,c,i,a,G,E,X,m,n,C,P,l,t,M,D,d,g
+#Flags used h,v,u,U,c,i,a,G,E,X,m,n,C,P,l,t,M,D,d,g,o
+#Short flags differ only by case (e.g. -d/-D, -m/-M) so matching must be case sensitive
+Getopt::Long::Configure('no_ignore_case');
 GetOptions(
     "help|h!" => \$help,
     "verbose|v!" => \$verbose,
@@ -238,7 +245,7 @@ GetOptions(
     "disorder-filter|D!" => \$disorder_filter,
     "anchor-datapath|d=s" => \$anchor_datapath,
     "go-filter|g=s" => \$go_filter,
-    "organism-filter|g=s" => \$organism_filter,
+    "organism-filter|o=s" => \$organism_filter,
 ) or die "Fatal Error: Problem parsing command-line ".$!;
 
 my @fasta_files = @ARGV;
@@ -249,7 +256,11 @@ pod2usage(-exitstatus => 0, -verbose => 2) if $help;
 pod2usage(-exitstatus => 0, -verbose => 1, -msg => "mELM version $VERSION by Matt Oates (C) 2014-2022. Please provide some sequence files to mask or assign ELM motifs to.")
     unless $update or $upgrade or $list_classes or $list_instances or scalar @fasta_files >= 1;
 
+#Constructing the library only reads the local cache, downloading is decided below
+my $library = ELM::Library->new();
+
 my $elm = ELM->new(
+            library => $library,
             type => $type,
             max_class_expect => $max_class_expect,
             min_elm_complexity => $min_elm_complexity,
@@ -259,8 +270,8 @@ my $elm = ELM->new(
             logic_filter => $logic_filter,
             go_filter => $go_filter,
             organism_filter => $organism_filter,
-            num_elms_threshold => $num_elms,
-            anchor => ELM::Anchor->new(anchor_datapath => $anchor_datapath)
+            num_elms_threshold => $num_elms // 1,
+            anchor => ELM::Anchor->new(anchor_datapath => $anchor_datapath),
 );
 
 #If we need anchor make sure it's there first
@@ -271,46 +282,50 @@ if ($upgrade) {
     #Upgrade the melm script to the latest version
     #TODO refactor this to get the latest release fatpack bundle!
     #i.e. for $tag=v1.4.0 get https://github.com/MattOates/melm/releases/download/$tag/melm
-    #TODO this has unsafe overwrite without backup of old file, change this!
 
     say STDERR "Upgrading melm version to latest from GitHub.";
     my $melm_path = abs_path(__FILE__);
     say STDERR "Getting latest melm script from GitHub.";
     my $melm = get_www('https://raw.githubusercontent.com/MattOates/melm/master/bin/melm');
+    die "Downloaded file does not look like the melm script, not upgrading.\n"
+        unless $melm =~ /\A#!.*perl/ and $melm =~ /^package ELM\b|^use ELM;/m;
     say STDERR "Upgrading your copy of melm to latest version.";
-    open my $melm_fh, '>', $melm_path or die "Could not open melm script for writing.";
-    binmode($melm_fh, ':encoding(utf8)');
-    print $melm_fh $melm;
-    close $melm_fh or die "Could not close melm script.";
-    `$melm_path --verbose --update`;
+    my $backup = replace_file($melm_path, $melm);
+    say STDERR "Previous version backed up to $backup";
+    system($^X, $melm_path, '--verbose', '--update') == 0
+        or die "Upgraded melm failed to update the ELM library.\n";
 
     say STDERR "Done!";
     exit;
 }
 
-if ($elm->go_filter and not $elm->library->go_terms_version) {
-    say STDERR "You're trying to use a GO filter with no cached GO data, trying to update to fetch GO data";
-    $elm->library->update();
-    if (not $elm->library->go_terms_version) {
-        say STDERR "Something appears to have failed with fetching GO data. Cannot proceed.";
-        exit;
-    }
+#Download the ELM library when asked to, or when there's no local copy yet
+if ($update) {
+    $library->update();
+} else {
+    $library->fetch_if_missing();
 }
 
-#Update the ELM classes file and populate elms
-if ($update or not $elm->library->exists) {
-    $elm->library->update();
+if ($elm->go_filter and not $library->go_terms_version) {
+    unless ($library->updated) {
+        say STDERR "You're trying to use a GO filter with no cached GO data, trying to update to fetch GO data";
+        $library->update();
+    }
+    if (not $library->go_terms_version) {
+        say STDERR "Something appears to have failed with fetching GO data. Cannot proceed.";
+        exit 1;
+    }
 }
 
 #Dump out the ELM classes cache
 if ($list_classes) {
-    $elm->library->list_classes();
+    $library->list_classes();
     exit;
 }
 
 #Dump out the ELM instances cache
 if ($list_instances) {
-    $elm->library->list_instances();
+    $library->list_instances();
     exit;
 }
 
@@ -339,7 +354,7 @@ foreach my $file (@fasta_files) {
                 #sequence_motif
                 if ($gff) {
                     foreach my $ass (@$assignment) {
-                        say $seq->id . "\tmELM\tsequence_motif\t$ass->[1]\t$ass->[2]\t$ass->[4]\t.\t.\tID=$gff_id;Name=$ass->[0];Alias=$elm->library->elms{$ass->[0]}{accession}";
+                        say $seq->id . "\tmELM\tsequence_motif\t$ass->[1]\t$ass->[2]\t$ass->[4]\t.\t.\tID=$gff_id;Name=$ass->[0];Alias=" . $library->elms->{$ass->[0]}{accession};
                         $gff_id++;
                     }
                 } else {

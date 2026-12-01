@@ -1,3 +1,22 @@
+###v1.4.4 (unreleased)
+   * Fixed ANCHOR MoRF/disorder filtering (-M/-D), which crashed; ANCHOR now runs once per sequence instead of once per ELM class
+   * Fixed --logic-filter overwriting instance data and excluding true positive matches
+   * Fixed -o clashing with -g, and short flags differing only by case (-d/-D, -m/-M, -c/-C, -u/-U, -g/-G) being confused
+   * Fixed --upgrade crashing; it now backs up the old script and replaces it atomically
+   * Fixed --num-elms having no effect when masking motif free regions
+   * Fixed GFF3 Alias and --list-classes/--list-instances headers printing Perl object addresses
+   * Overlapping motif matches are now all reported
+   * Added unit and CLI tests
+   * Fixed the ELM library being downloaded twice on first run with --update (and with --update -g on an old cache)
+   * ELM::Library->new no longer downloads; use fetch_if_missing() or update(). ELM->new still fetches a missing library on first use
+   * Tidied the object model: ELM::Anchor uses a plain Class::Tiny default instead of a hand written accessor, checks its data path exists, and attributes are documented
+   * ELM cache is now written atomically, as sorted plain ASCII; version lines with CRLF endings are parsed correctly
+   * Bundled ELM library refreshed from the 2026-12-01 ELM download: 353 classes, 4277 instances, and now GO terms (was the 2016 snapshot with 251 classes and no GO data)
+   * ELM library cache is now JSON (~/.elm.json, bundled as .elm.json) instead of Perl code loaded with eval (~/.elm.dat). An existing ~/.elm.dat is converted automatically on first run without executing it. Loading is ~20x faster with Cpanel::JSON::XS installed
+   * Faster assignment: regexes compiled once, false positive lookups cached per class, GO/organism filters checked once per class instead of per match, cheaper motif scoring
+   * Replaced Travis CI with GitHub Actions (Perl 5.20-5.42 on Linux, plus macOS), coverage via Coveralls, and a job that builds and tests the CPAN distribution
+   * Build.PL is now the single build file: AGPL-3 license (was wrongly LGPL-3), Perl 5.20 minimum, no author tooling forced on users; removed the stale Makefile.PL
+
 ###2019-05-17
    * Updated timeout so that downloads from ELM.eu.org are more likely to succeed.
    * Cut a new maintenance release 1.4.3

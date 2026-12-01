@@ -1,0 +1,112 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Cancel superseded runs on the same branch or pull request
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # BioPerl's optional XML/DB backends need these headers to build
+  BIOPERL_APT_DEPS: libxml2-dev libexpat1-dev libdb-dev
+
+jobs:
+  test:
+    name: Perl ${{ matrix.perl }} on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest]
+        # 5.20 is the minimum supported version (signatures, postfix deref)
+        perl: ['5.20', '5.26', '5.32', '5.36', '5.42']
+        include:
+          - os: macos-latest
+            perl: '5.42'
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system libraries
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y $BIOPERL_APT_DEPS
+
+      - uses: shogo82148/actions-setup-perl@v1
+        with:
+          perl-version: ${{ matrix.perl }}
+          install-modules-with: cpanm
+          install-modules-args: --notest
+          enable-modules-cache: true
+
+      - name: Run tests
+        run: prove -lr t
+
+  author:
+    name: Author tests (POD, MANIFEST) and coverage
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system libraries
+        run: sudo apt-get update && sudo apt-get install -y $BIOPERL_APT_DEPS
+
+      - uses: shogo82148/actions-setup-perl@v1
+        with:
+          perl-version: '5.42'
+          install-modules-with: cpanm
+          install-modules-args: --notest --with-develop
+          enable-modules-cache: true
+
+      - name: Run tests with coverage
+        env:
+          RELEASE_TESTING: 1
+          # Propagates into the bin/melm subprocesses started by the CLI tests
+          PERL5OPT: -MDevel::Cover=-silent,1,-select,^(lib|bin)/,-ignore,^t/
+        run: prove -lr t
+
+      - name: Upload coverage to Coveralls
+        env:
+          # Devel::Cover::Report::Coveralls accepts the workflow token on GitHub Actions
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: cover -report coveralls
+
+  dist:
+    name: Build and test the CPAN distribution
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system libraries
+        run: sudo apt-get update && sudo apt-get install -y $BIOPERL_APT_DEPS
+
+      - uses: shogo82148/actions-setup-perl@v1
+        with:
+          perl-version: '5.42'
+          install-modules-with: cpanm
+          install-modules-args: --notest --with-configure
+          enable-modules-cache: true
+
+      # disttest builds the distribution from MANIFEST and runs the tests
+      # inside it, so a missing MANIFEST entry or broken Build.PL fails here
+      - name: Configure, build and test the distribution
+        run: |
+          perl Build.PL
+          ./Build
+          ./Build disttest
+          ./Build dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ELM-dist
+          path: ELM-*.tar.gz
+          if-no-files-found: error

@@ -1,6 +1,7 @@
-.elm.dat
-.travis.yml
+.elm.json
+.github/workflows/ci.yml
 bin/melm
+Build.PL
 CHANGES.md
 cpanfile
 ignore.txt
@@ -11,11 +12,20 @@ lib/ELM/Calc.pm
 lib/ELM/Library.pm
 lib/ELM/Utils.pm
 LICENSE
-Makefile.PL
 MANIFEST			This list of files
 README.md
 t/00-load.t
 t/01-library.t
+t/02-calc.t
+t/03-assign.t
+t/04-anchor.t
+t/05-utils.t
+t/06-cli.t
+t/07-caching.t
+t/08-update.t
+t/09-cache-format.t
+t/lib/MockELMServer.pm
+t/lib/TestELM.pm
 t/manifest.t
 t/pod-coverage.t
 t/pod.t

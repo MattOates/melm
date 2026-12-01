@@ -1,4 +1,4 @@
-package ELM::Calc v1.4.3;
+package ELM::Calc v1.4.4;
 require Exporter;
 =encoding UTF-8
 =head1 NAME
@@ -7,7 +7,7 @@ ELM::Calc - Functions for calculating sequence assignment specific tasks
 
 =head1 VERSION
 
-Version v1.4.3
+Version v1.4.4
 
 =cut
 
@@ -16,6 +16,8 @@ use strict;
 use warnings;
 no warnings 'experimental::signatures';
 use feature 'signatures';
+
+use List::Util qw(min max);
 
 our @ISA = qw(Exporter);
 our @EXPORT_OK = qw(coverage any_overlap runencode);
