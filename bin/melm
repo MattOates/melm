@@ -256,7 +256,11 @@ pod2usage(-exitstatus => 0, -verbose => 2) if $help;
 pod2usage(-exitstatus => 0, -verbose => 1, -msg => "mELM version $VERSION by Matt Oates (C) 2014-2022. Please provide some sequence files to mask or assign ELM motifs to.")
     unless $update or $upgrade or $list_classes or $list_instances or scalar @fasta_files >= 1;
 
+#Constructing the library only reads the local cache, downloading is decided below
+my $library = ELM::Library->new();
+
 my $elm = ELM->new(
+            library => $library,
             type => $type,
             max_class_expect => $max_class_expect,
             min_elm_complexity => $min_elm_complexity,
@@ -267,7 +271,7 @@ my $elm = ELM->new(
             go_filter => $go_filter,
             organism_filter => $organism_filter,
             num_elms_threshold => $num_elms // 1,
-            anchor => ELM::Anchor->new(anchor_datapath => $anchor_datapath)
+            anchor => ELM::Anchor->new(anchor_datapath => $anchor_datapath),
 );
 
 #If we need anchor make sure it's there first
@@ -295,16 +299,18 @@ if ($upgrade) {
     exit;
 }
 
-#Loading the library auto-fetches it on first use, update() only downloads
-#once per run so asking for --update at the same time doesn't fetch twice
-my $library = $elm->library;
+#Download the ELM library when asked to, or when there's no local copy yet
 if ($update) {
     $library->update();
+} else {
+    $library->fetch_if_missing();
 }
 
 if ($elm->go_filter and not $library->go_terms_version) {
-    say STDERR "You're trying to use a GO filter with no cached GO data, trying to update to fetch GO data";
-    $library->update();
+    unless ($library->updated) {
+        say STDERR "You're trying to use a GO filter with no cached GO data, trying to update to fetch GO data";
+        $library->update();
+    }
     if (not $library->go_terms_version) {
         say STDERR "Something appears to have failed with fetching GO data. Cannot proceed.";
         exit 1;
@@ -313,13 +319,13 @@ if ($elm->go_filter and not $library->go_terms_version) {
 
 #Dump out the ELM classes cache
 if ($list_classes) {
-    $elm->library->list_classes();
+    $library->list_classes();
     exit;
 }
 
 #Dump out the ELM instances cache
 if ($list_instances) {
-    $elm->library->list_instances();
+    $library->list_instances();
     exit;
 }
 
@@ -348,7 +354,7 @@ foreach my $file (@fasta_files) {
                 #sequence_motif
                 if ($gff) {
                     foreach my $ass (@$assignment) {
-                        say $seq->id . "\tmELM\tsequence_motif\t$ass->[1]\t$ass->[2]\t$ass->[4]\t.\t.\tID=$gff_id;Name=$ass->[0];Alias=" . $elm->library->elms->{$ass->[0]}{accession};
+                        say $seq->id . "\tmELM\tsequence_motif\t$ass->[1]\t$ass->[2]\t$ass->[4]\t.\t.\tID=$gff_id;Name=$ass->[0];Alias=" . $library->elms->{$ass->[0]}{accession};
                         $gff_id++;
                     }
                 } else {

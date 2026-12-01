@@ -23,7 +23,7 @@ use ELM::AminoAcids 'score';
 use ELM::Calc qw(runencode any_overlap);
 
 use Class::Tiny qw(
-    type 
+    type
     max_class_expect
     min_elm_complexity
     max_elm_probability
@@ -33,8 +33,12 @@ use Class::Tiny qw(
     go_filter
     organism_filter), {
     num_elms_threshold => sub { 1 },
-	library => sub { ELM::Library->new() },
-	anchor => sub { ELM::Anchor->new() },
+    #Downloads the ELM library on first use if there is no local copy
+    library            => sub { ELM::Library->new->fetch_if_missing },
+    anchor             => sub { ELM::Anchor->new },
+    #Internal caches, not constructor arguments
+    _regex_cache       => sub { {} },
+    _logic_cache       => sub { {} },
 };
 
 =head1 SYNOPSIS
@@ -45,6 +49,59 @@ This class is responsible for all high level analysis that can be performed with
 
     my $elm = ELM->new();
     ...
+
+=head1 ATTRIBUTES
+
+All optional, passed to C<new>. Unset filters are not applied.
+
+=over 4
+
+=item library
+
+An L<ELM::Library>. Defaults to the local library, downloading it from
+elm.eu.org on first use if there isn't one.
+
+=item anchor
+
+An L<ELM::Anchor>, used by the MoRF and disorder filters.
+
+=item type
+
+Only assign ELM classes of this type: CLV, DEG, DOC, LIG, MOD or TRG.
+
+=item max_class_expect
+
+Skip ELM classes whose annotated probability is at or above this.
+
+=item min_elm_complexity / max_elm_probability
+
+Drop matches whose entropy rate is below, or whose probability is above,
+these limits.
+
+=item logic_filter
+
+Drop matches identical to a known false positive instance of the class.
+
+=item morf_filter / disorder_filter
+
+Only keep matches overlapping an ANCHOR predicted binding (MoRF) region, or
+an IUPred disordered region. Requires ANCHOR.
+
+=item go_filter
+
+Only use classes annotated with this GO term ID (digits, without C<GO:>).
+
+=item organism_filter
+
+Only use classes with a true positive instance in an organism whose name
+contains this text (case insensitive).
+
+=item num_elms_threshold
+
+Number of overlapping ELMs a residue needs to count as motif rich when
+masking. Defaults to 1.
+
+=back
 
 =head1 METHODS
 
@@ -209,18 +266,18 @@ sub mask($self,$sequence,$assignments,%opt) {
 
 #Compile each ELM regex once, wrapped in a zero width lookahead so overlapping matches are found
 sub _compiled_regex($self, $regex) {
-    return $self->{_regex_cache}{$regex} //= qr/(?=($regex))/;
+    return $self->_regex_cache->{$regex} //= qr/(?=($regex))/;
 }
 
 #Set of instance sequences with the given logic (default FP) for an ELM class.
 #Cached per class, and rebuilt if the library's instance data is replaced.
 sub _logic_excluded_seqs($self, $elm_name, $logic = 'FP') {
     my $instances = $self->library->elms->{$elm_name}{instances} // [];
-    my $cached = $self->{_logic_cache}{$logic}{$elm_name};
+    my $cached = $self->_logic_cache->{$logic}{$elm_name};
     return $cached->{seqs} if $cached and $cached->{instances} == $instances;
     my %seqs = map { $_->{seq} => undef }
                grep { defined $_->{logic} and $_->{logic} eq $logic and defined $_->{seq} } @$instances;
-    $self->{_logic_cache}{$logic}{$elm_name} = { instances => $instances, seqs => \%seqs };
+    $self->_logic_cache->{$logic}{$elm_name} = { instances => $instances, seqs => \%seqs };
     return \%seqs;
 }
 

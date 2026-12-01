@@ -28,6 +28,8 @@ subtest 'datapath' => sub {
     is(ELM::Anchor->new(anchor_datapath => undef)->anchor_datapath, $dir, 'explicit undef falls back to default');
     is(ELM::Anchor->new(anchor_datapath => '/tmp')->anchor_datapath, '/tmp', 'explicit path is kept');
     ok eval { ELM::Anchor->new->check_anchor_installation; 1 }, 'installation check passes';
+    eval { ELM::Anchor->new(anchor_datapath => '/nonexistent/anchor')->check_anchor_installation };
+    like $@, qr{ANCHOR data path /nonexistent/anchor is not a directory}, 'bad datapath reported';
 };
 
 subtest 'ANCHOR output is parsed' => sub {

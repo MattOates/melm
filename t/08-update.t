@@ -27,9 +27,20 @@ my $cache = File::Spec->catfile($home, '.elm.json');
 local $ENV{MOCK_ELM_LOG} = File::Spec->catfile($home, 'fetches.log');
 local $ENV{HOME} = $home; # never pick up (or convert) a real ~/.elm.dat
 
-subtest 'first use fetches and parses the library once' => sub {
+subtest 'constructing a library never downloads' => sub {
     my $lib = ELM::Library->new(elm_lib_path => $cache);
-    is fetches($ENV{MOCK_ELM_LOG}), 1, 'library fetched automatically';
+    is fetches($ENV{MOCK_ELM_LOG}), 0, 'no download from new()';
+    ok !$lib->is_loaded, 'nothing loaded without a cache';
+    ok !-e $cache, 'no cache written';
+};
+
+subtest 'fetch_if_missing fetches and parses the library once' => sub {
+    my $lib = ELM::Library->new(elm_lib_path => $cache);
+    is $lib->fetch_if_missing, $lib, 'returns the library for chaining';
+    is fetches($ENV{MOCK_ELM_LOG}), 1, 'library fetched when missing';
+    ok $lib->is_loaded, 'and loaded';
+    $lib->fetch_if_missing;
+    is fetches($ENV{MOCK_ELM_LOG}), 1, 'not fetched again once loaded';
     $lib->update;
     is fetches($ENV{MOCK_ELM_LOG}), 1, 'a second update in the same run does not download again';
     $lib->update(force => 1);
@@ -88,6 +99,7 @@ subtest 'melm --update on first run downloads once' => sub {
     for my $case (
         [ 'first run --update',           [ '--update', '--list-classes' ], 1 ],
         [ '--update with -g and GO data', [ '--update', '-g', '0005634', '--list-classes' ], 1 ],
+        [ 'first run without --update',   [ '--list-classes' ], 1 ],
     ) {
         my ($name, $args, $expected) = @$case;
         my $fresh = tempdir(CLEANUP => 1);

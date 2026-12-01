@@ -22,11 +22,13 @@ use IPC::Cmd qw(
     run_forked
 );
 
-use subs 'anchor_datapath';
-use Class::Tiny { anchor_datapath => sub {
-    my $anchor = can_run('anchor');
-    return $anchor ? dirname($anchor) : undef;
-} };
+use Class::Tiny {
+    #ANCHOR keeps its data files next to its binary unless told otherwise
+    anchor_datapath => sub {
+        my $anchor = can_run('anchor');
+        return $anchor ? dirname($anchor) : undef;
+    },
+};
 
 =head1 SYNOPSIS
 
@@ -42,32 +44,39 @@ To create an ELM::Anchor explicitly.
 
 =head1 METHODS
 
-=head2 anchor_datapath
+=head1 ATTRIBUTES
 
-Get/Set the ANCHOR datapath, default to install directory
+=over 4
+
+=item anchor_datapath
+
+Directory holding ANCHOR's data files. Defaults to the directory containing
+the C<anchor> binary on C<PATH>, or C<undef> if ANCHOR isn't installed.
+
+=back
+
+=head2 BUILD
+
+Treat an explicit C<< anchor_datapath => undef >> (e.g. an unset command line
+option) the same as not passing it, so the default is used.
 
 =cut
-sub anchor_datapath($self, $path = undef) {
-    my $defaults = Class::Tiny->get_all_attribute_defaults_for( ref $self );
-    if ($path) {
-        return $self->{anchor_datapath} = $path;
-    }
-    elsif ( defined $self->{anchor_datapath} ) {
-        return $self->{anchor_datapath};
-    }
-    else {
-        return $self->{anchor_datapath} = $defaults->{anchor_datapath}->();
-    }
+sub BUILD($self, $args) {
+    delete $self->{anchor_datapath} unless defined $self->{anchor_datapath};
 }
 
 =head2 check_anchor_installation
 
-Test if ANCHOR is installed and get the directory where it's located assuming this is the datapath
+Die with a helpful message unless ANCHOR is installed and its data path
+is an existing directory.
 
 =cut
 sub check_anchor_installation($self) {
     die "ANCHOR is not installed on this machine, you can get it from http://anchor.enzim.hu/\n"
-        unless can_run('anchor') and $self->anchor_datapath;
+        unless can_run('anchor');
+    my $datapath = $self->anchor_datapath;
+    die "ANCHOR data path " . ($datapath // '(none)') . " is not a directory, set it with --anchor-datapath\n"
+        unless defined $datapath and -d $datapath;
 }
 
 =head2 assign

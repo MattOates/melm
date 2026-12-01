@@ -52,9 +52,33 @@ To create an ELM::Library explicitly.
 
 =head1 METHODS
 
+=head1 ATTRIBUTES
+
+These can be passed to C<new>:
+
+=over 4
+
+=item elm_lib_path
+
+Path of the JSON library cache, F<~/.elm.json> by default.
+
+=item legacy_lib_path
+
+Path of a pre-JSON F<.elm.dat> cache to convert if there is no JSON cache,
+F<~/.elm.dat> by default. Pass C<undef> to disable conversion.
+
+=back
+
+These are read only, populated from the cache or by L</update>:
+C<elms> (the classes keyed by ELM identifier), C<classes_version>,
+C<instances_version>, C<go_terms_version>, and C<updated> (true once this
+object has downloaded the library).
+
 =head2 BUILD
 
-Load the ELM classes when we instantiate
+Load the local ELM library, if there is one, when the object is created.
+Construction never touches the network: call L</fetch_if_missing> or
+L</update> to download.
 
 =cut
 sub BUILD($self, $args) {
@@ -63,19 +87,42 @@ sub BUILD($self, $args) {
 
 =head2 exists
 
-Check to see if the library exists
+Check to see if the library cache file exists
 
 =cut
 sub exists($self) {
     return -e $self->elm_lib_path;
 }
 
+=head2 is_loaded
+
+True if library data has been loaded from disk or downloaded
+
+=cut
+sub is_loaded($self) {
+    return defined $self->classes_version;
+}
+
+=head2 fetch_if_missing
+
+Download the library from elm.eu.org if none could be loaded from disk.
+Returns the library, so it can be chained after C<new>.
+
+=cut
+sub fetch_if_missing($self) {
+    unless ($self->is_loaded) {
+        say STDERR "Could not find an ELM library at " . $self->elm_lib_path . " so fetching a fresh one for the first time";
+        $self->update;
+    }
+    return $self;
+}
+
 =head2 load_elm_classes
 
 Load the cached ELM classes/instances data from the JSON cache at
 C<elm_lib_path> (F<~/.elm.json> by default). If there is no JSON cache but
-an older melm F<~/.elm.dat> cache exists it is converted to JSON. Otherwise
-a fresh library is downloaded from elm.eu.org.
+an older melm F<~/.elm.dat> cache exists it is converted to JSON. If there
+is neither, nothing is loaded and L</is_loaded> is false.
 
 =cut
 sub load_elm_classes($self) {
@@ -88,8 +135,7 @@ sub load_elm_classes($self) {
         $self->_write_cache();
         say STDERR "Done, $legacy is no longer used and can be deleted";
     } else {
-        say STDERR "Could not find an ELM library at " . $self->elm_lib_path . " so auto-fetching a fresh one for the first time";
-        $self->update;
+        return;
     }
     say STDERR "Local ELM cache has no GO term data, run `melm --update` to fetch it"
         unless $self->go_terms_version;

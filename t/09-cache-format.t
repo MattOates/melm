@@ -85,7 +85,7 @@ subtest 'cache output is stable and ASCII' => sub {
     my $home = tempdir(CLEANUP => 1);
     local $ENV{HOME} = $home;
     local $ENV{MOCK_ELM_LOG};
-    my $lib = quietly(sub { ELM::Library->new });   # fetched from the mock server
+    my $lib = quietly(sub { ELM::Library->new->fetch_if_missing });   # fetched from the mock server
     my $first = slurp("$home/.elm.json");
     unlike $first, qr/[^\x00-\x7f]/, 'plain ASCII despite unicode descriptions';
     quietly(sub { $lib->update(force => 1) });

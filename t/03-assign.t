@@ -73,4 +73,12 @@ subtest 'num_elms threshold applies to masking in both directions' => sub {
     is $elm->mask($seq, $elm->collapse_assignment($seq, \@ass, invert => 1), hard_mask => 1), 'xKKx', 'hard mask';
 };
 
+subtest 'ELM defaults' => sub {
+    my $elm = ELM->new(library => $lib);
+    is $elm->num_elms_threshold, 1, 'num_elms_threshold defaults to 1';
+    isa_ok $elm->anchor, 'ELM::Anchor';
+    is ref $elm->_regex_cache, 'HASH', 'caches are lazily created attributes';
+    isnt $elm->_regex_cache, ELM->new(library => $lib)->_regex_cache, 'and not shared between objects';
+};
+
 done_testing();
