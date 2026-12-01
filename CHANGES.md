@@ -9,6 +9,8 @@
    * Added unit and CLI tests
    * Fixed the ELM library being downloaded twice on first run with --update (and with --update -g on an old cache)
    * ELM::Library->new no longer downloads; use fetch_if_missing() or update(). ELM->new still fetches a missing library on first use
+   * Release pipeline: pushing a version tag builds the single-file (fatpacked) melm, smoke tests it with only core Perl (including downloading ELM data, which the v1.4.3 file could not do as Net::HTTP was not bundled), and publishes it with the CPAN tarball, an ELM library snapshot and checksums. See RELEASING.md
+   * --upgrade now downloads the latest release's single-file melm instead of bin/melm from master; MELM_ELM_URL can point downloads at an ELM mirror
    * Tidied the object model: ELM::Anchor uses a plain Class::Tiny default instead of a hand written accessor, checks its data path exists, and attributes are documented
    * ELM cache is now written atomically, as sorted plain ASCII; version lines with CRLF endings are parsed correctly
    * Bundled ELM library refreshed from the 2026-12-01 ELM download: 353 classes, 4277 instances, and now GO terms (was the 2016 snapshot with 251 classes and no GO data)

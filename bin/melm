@@ -279,14 +279,11 @@ $elm->anchor->check_anchor_installation() if ($morf_filter or $disorder_filter);
 
 #Upgade the melm script to the latest version
 if ($upgrade) {
-    #Upgrade the melm script to the latest version
-    #TODO refactor this to get the latest release fatpack bundle!
-    #i.e. for $tag=v1.4.0 get https://github.com/MattOates/melm/releases/download/$tag/melm
-
+    #Releases attach a single-file (fatpacked) melm with its dependencies bundled
     say STDERR "Upgrading melm version to latest from GitHub.";
     my $melm_path = abs_path(__FILE__);
-    say STDERR "Getting latest melm script from GitHub.";
-    my $melm = get_www('https://raw.githubusercontent.com/MattOates/melm/master/bin/melm');
+    say STDERR "Getting the latest melm release from GitHub.";
+    my $melm = get_www('https://github.com/MattOates/melm/releases/latest/download/melm');
     die "Downloaded file does not look like the melm script, not upgrading.\n"
         unless $melm =~ /\A#!.*perl/ and $melm =~ /^package ELM\b|^use ELM;/m;
     say STDERR "Upgrading your copy of melm to latest version.";

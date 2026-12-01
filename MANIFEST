@@ -1,9 +1,16 @@
 .elm.json
 .github/workflows/ci.yml
+.github/workflows/fatpack.yml
+.github/workflows/release.yml
 bin/melm
 Build.PL
 CHANGES.md
 cpanfile
+dev/build-fatpack.sh
+dev/exercise-melm.sh
+dev/lib/MelmRuntimeTrace.pm
+dev/mock-elm-site.pl
+dev/release-notes.sh
 ignore.txt
 lib/ELM.pm
 lib/ELM/AminoAcids.pm
@@ -14,6 +21,7 @@ lib/ELM/Utils.pm
 LICENSE
 MANIFEST			This list of files
 README.md
+RELEASING.md
 t/00-load.t
 t/01-library.t
 t/02-calc.t
@@ -24,6 +32,7 @@ t/06-cli.t
 t/07-caching.t
 t/08-update.t
 t/09-cache-format.t
+t/lib/MockELMData.pm
 t/lib/MockELMServer.pm
 t/lib/TestELM.pm
 t/manifest.t

@@ -113,4 +113,16 @@ subtest 'melm --update on first run downloads once' => sub {
     }
 };
 
+subtest 'MELM_ELM_URL points downloads at a mirror' => sub {
+    my $dir = tempdir(CLEANUP => 1);
+    local $ENV{MELM_ELM_URL} = 'http://mirror.example.org/elm/';
+    local $ENV{MOCK_ELM_LOG} = "$dir/fetches.log";
+    my $lib = ELM::Library->new(elm_lib_path => "$dir/.elm.json", legacy_lib_path => undef);
+    is $lib->elm_base_url, 'http://mirror.example.org/elm', 'base URL from the environment, trailing slash removed';
+    $lib->update;
+    open my $log, '<', "$dir/fetches.log" or die $!;
+    my @urls = <$log>;
+    is scalar(grep { m{^http://mirror\.example\.org/elm/} } @urls), 4, 'all four files fetched from the mirror';
+};
+
 done_testing();
