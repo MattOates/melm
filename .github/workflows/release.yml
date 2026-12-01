@@ -1,17 +1,29 @@
 name: Release
 
-# Pushing a version tag (e.g. v1.4.4) checks the version and changelog,
-# builds and smoke tests the single-file melm, then publishes a GitHub
-# release with it attached. See RELEASING.md.
+# Checks the version and changelog, builds and smoke tests the single-file
+# melm, then publishes a GitHub release with it attached. See RELEASING.md.
+#
+# Start it either by pushing a version tag (e.g. v1.4.4), or from the
+# Actions tab with "Run workflow" on master and a version to release, in
+# which case the workflow creates the tag itself (no local git needed).
 on:
   push:
     tags: ['v*.*.*']
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version to release, e.g. v1.4.4 (tags the master commit this runs on)'
+        required: true
+        type: string
 
 permissions:
   contents: read
 
+env:
+  TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.version || github.ref_name }}
+
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ github.event_name == 'workflow_dispatch' && inputs.version || github.ref_name }}
   cancel-in-progress: false
 
 jobs:
@@ -20,8 +32,22 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
+      - name: Run from master, and the tag (if it exists) is this commit
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          if [ "$GITHUB_REF" != refs/heads/master ]; then
+            echo "::error::Run this workflow on master, not $GITHUB_REF"; exit 1
+          fi
+          # The commit the tag points at (the peeled ^{} line for annotated tags)
+          existing=$(git ls-remote --tags origin "$TAG" \
+            | awk '$2 ~ /\^\{\}$/ { peeled = $1 } { plain = $1 } END { print peeled ? peeled : plain }')
+          if [ -n "$existing" ] && [ "$existing" != "$GITHUB_SHA" ]; then
+            echo "::error::Tag $TAG already exists on another commit ($existing)"; exit 1
+          fi
+
       - name: Tag matches the code and CHANGES.md is ready
-        run: dev/release-notes.sh "$GITHUB_REF_NAME"
+        run: dev/release-notes.sh "$TAG"
 
   fatpack:
     needs: check
@@ -50,15 +76,20 @@ jobs:
           (cd assets && sha256sum * > SHA256SUMS)
           cat assets/SHA256SUMS
 
-      - name: Create release
+      - name: Create or update the release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          tag="$GITHUB_REF_NAME"
           # vMAJOR.MINOR.PATCH: MAJOR.MINOR is the ELM release tracked, PATCH counts melm releases
-          IFS=. read -r major minor patch <<< "${tag#v}"
-          dev/release-notes.sh "$tag" > notes.md
-          gh release create "$tag" assets/* \
-            --title "ELM $major.$minor maintenance release $patch" \
-            --notes-file notes.md \
-            --verify-tag
+          IFS=. read -r major minor patch <<< "${TAG#v}"
+          title="ELM $major.$minor maintenance release $patch"
+          dev/release-notes.sh "$TAG" > notes.md
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            # e.g. a re-run, or a release drafted on github.com: refresh it
+            gh release upload "$TAG" assets/* --clobber
+            gh release edit "$TAG" --title "$title" --notes-file notes.md
+          else
+            # Creates the tag on this commit if it doesn't exist yet (Run workflow)
+            gh release create "$TAG" assets/* --target "$GITHUB_SHA" \
+              --title "$title" --notes-file notes.md
+          fi

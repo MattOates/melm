@@ -35,13 +35,21 @@ The release notes are the version's section of `CHANGES.md`.
 
        dev/release-notes.sh vX.Y.Z
 
-6. Merge to `master`, then tag and push:
+6. Merge to `master`, then start the release either way:
+   - **From a browser** (no git needed): on GitHub go to *Actions →
+     Release → Run workflow*, keep the branch as `master`, enter the
+     version (e.g. `v1.4.4`) and run it. The workflow creates the tag on
+     the current `master` commit.
+   - **From git**: tag and push.
 
-       git tag vX.Y.Z
-       git push origin vX.Y.Z
+         git tag vX.Y.Z origin/master
+         git push origin vX.Y.Z
 
-The workflow refuses to release if the tag doesn't match the code's version
-or the `CHANGES.md` section is missing or still marked unreleased.
+The workflow refuses to release if the tag doesn't match the code's version,
+the `CHANGES.md` section is missing or still marked unreleased, or (when run
+from the browser) it isn't run on `master` or the tag already exists on a
+different commit. Re-running it, or running it for a release already drafted
+on github.com, updates that release's files and notes rather than failing.
 
 ## Building the single-file melm locally
 
