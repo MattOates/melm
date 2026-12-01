@@ -23,7 +23,10 @@ use IPC::Cmd qw(
 );
 
 use subs 'anchor_datapath';
-use Class::Tiny { anchor_datapath => sub {dirname(can_run('anchor'))} };
+use Class::Tiny { anchor_datapath => sub {
+    my $anchor = can_run('anchor');
+    return $anchor ? dirname($anchor) : undef;
+} };
 
 =head1 SYNOPSIS
 
@@ -44,12 +47,12 @@ To create an ELM::Anchor explicitly.
 Get/Set the ANCHOR datapath, default to install directory
 
 =cut
-sub anchor_datapath($self, $path) {
+sub anchor_datapath($self, $path = undef) {
     my $defaults = Class::Tiny->get_all_attribute_defaults_for( ref $self );
     if ($path) {
         return $self->{anchor_datapath} = $path;
     }
-    elsif ( exists $self->{anchor_datapath} ) {
+    elsif ( defined $self->{anchor_datapath} ) {
         return $self->{anchor_datapath};
     }
     else {
@@ -63,7 +66,8 @@ Test if ANCHOR is installed and get the directory where it's located assuming th
 
 =cut
 sub check_anchor_installation($self) {
-    die "ANCHOR is not installed on this machine, you can get it from http://anchor.enzim.hu/" unless $self->anchor_datapath ;
+    die "ANCHOR is not installed on this machine, you can get it from http://anchor.enzim.hu/\n"
+        unless can_run('anchor') and $self->anchor_datapath;
 }
 
 =head2 assign
@@ -74,7 +78,12 @@ Get anchor morf and disorder assignments for a sequence
 sub assign($self,$sequence) {
 
     #Run ANCHOR
-    my $results = run_forked( "anchor -d $self->anchor_datapath -v /dev/stdin", { child_stdin => ">test\n$sequence\n", timeout => 600} );
+    my $datapath = $self->anchor_datapath;
+    die "No ANCHOR data path available, is ANCHOR installed?\n" unless defined $datapath;
+    (my $quoted_path = $datapath) =~ s/'/'\\''/g;
+    my $results = run_forked( "anchor -d '$quoted_path' -v /dev/stdin", { child_stdin => ">test\n$sequence\n", timeout => 600} );
+    die "ANCHOR failed to run (exit code $results->{exit_code}): $results->{stderr}\n"
+        if $results->{exit_code} or $results->{timeout};
     my @lines = split /\n/, $results->{stdout};
 
     #Return values

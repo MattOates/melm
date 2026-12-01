@@ -6,7 +6,7 @@ I<melm> - mELM masking of assigned ELM motifs
 
 =head1 USAGE
 
- melm [h,v,u,U,c,i,a,G,E,X,m,n,C,P,l,t,M,D,d] <SEQ FILES...>
+ melm [h,v,u,U,c,i,a,G,E,X,m,n,C,P,l,t,M,D,d,g,o] <SEQ FILES...>
     -h, --help
         this message
     -v, --verbose
@@ -83,7 +83,7 @@ Soft mask regions of a protein that do not contain any plausible ELM motifs
 
 Soft mask all regions of a protein that contain less than two linear motif classes, accounting for known false positives
 
-    melm --num-motifs=2 --logic-filter human_proteins.fa > human_proteins_motif_rich.fa
+    melm --num-elms=2 --logic-filter human_proteins.fa > human_proteins_motif_rich.fa
 
 Mask all PTM sites with 'X' in a set of seqences
 
@@ -179,6 +179,7 @@ use autodie;
 use feature 'say';
 
 #Core Deps
+use Cwd qw/abs_path/;
 use List::Util qw/min max sum/;
 use Getopt::Long;
 use Pod::Usage;
@@ -186,7 +187,7 @@ use Pod::Usage;
 #Non Core Deps
 use Bio::SeqIO;
 use ELM;
-use ELM::Utils 'get_www';
+use ELM::Utils qw(get_www replace_file);
 
 #Current version of the script
 our $VERSION = "v1.4.3";
@@ -216,7 +217,9 @@ my $anchor_datapath;
 my $go_filter;
 my $organism_filter;
 
-#Flags used h,v,u,U,c,i,a,G,E,X,m,n,C,P,l,t,M,D,d,g
+#Flags used h,v,u,U,c,i,a,G,E,X,m,n,C,P,l,t,M,D,d,g,o
+#Short flags differ only by case (e.g. -d/-D, -m/-M) so matching must be case sensitive
+Getopt::Long::Configure('no_ignore_case');
 GetOptions(
     "help|h!" => \$help,
     "verbose|v!" => \$verbose,
@@ -238,7 +241,7 @@ GetOptions(
     "disorder-filter|D!" => \$disorder_filter,
     "anchor-datapath|d=s" => \$anchor_datapath,
     "go-filter|g=s" => \$go_filter,
-    "organism-filter|g=s" => \$organism_filter,
+    "organism-filter|o=s" => \$organism_filter,
 ) or die "Fatal Error: Problem parsing command-line ".$!;
 
 my @fasta_files = @ARGV;
@@ -259,7 +262,7 @@ my $elm = ELM->new(
             logic_filter => $logic_filter,
             go_filter => $go_filter,
             organism_filter => $organism_filter,
-            num_elms_threshold => $num_elms,
+            num_elms_threshold => $num_elms // 1,
             anchor => ELM::Anchor->new(anchor_datapath => $anchor_datapath)
 );
 
@@ -271,18 +274,18 @@ if ($upgrade) {
     #Upgrade the melm script to the latest version
     #TODO refactor this to get the latest release fatpack bundle!
     #i.e. for $tag=v1.4.0 get https://github.com/MattOates/melm/releases/download/$tag/melm
-    #TODO this has unsafe overwrite without backup of old file, change this!
 
     say STDERR "Upgrading melm version to latest from GitHub.";
     my $melm_path = abs_path(__FILE__);
     say STDERR "Getting latest melm script from GitHub.";
     my $melm = get_www('https://raw.githubusercontent.com/MattOates/melm/master/bin/melm');
+    die "Downloaded file does not look like the melm script, not upgrading.\n"
+        unless $melm =~ /\A#!.*perl/ and $melm =~ /^package ELM\b|^use ELM;/m;
     say STDERR "Upgrading your copy of melm to latest version.";
-    open my $melm_fh, '>', $melm_path or die "Could not open melm script for writing.";
-    binmode($melm_fh, ':encoding(utf8)');
-    print $melm_fh $melm;
-    close $melm_fh or die "Could not close melm script.";
-    `$melm_path --verbose --update`;
+    my $backup = replace_file($melm_path, $melm);
+    say STDERR "Previous version backed up to $backup";
+    system($^X, $melm_path, '--verbose', '--update') == 0
+        or die "Upgraded melm failed to update the ELM library.\n";
 
     say STDERR "Done!";
     exit;
@@ -339,7 +342,7 @@ foreach my $file (@fasta_files) {
                 #sequence_motif
                 if ($gff) {
                     foreach my $ass (@$assignment) {
-                        say $seq->id . "\tmELM\tsequence_motif\t$ass->[1]\t$ass->[2]\t$ass->[4]\t.\t.\tID=$gff_id;Name=$ass->[0];Alias=$elm->library->elms{$ass->[0]}{accession}";
+                        say $seq->id . "\tmELM\tsequence_motif\t$ass->[1]\t$ass->[2]\t$ass->[4]\t.\t.\tID=$gff_id;Name=$ass->[0];Alias=" . $elm->library->elms->{$ass->[0]}{accession};
                         $gff_id++;
                     }
                 } else {

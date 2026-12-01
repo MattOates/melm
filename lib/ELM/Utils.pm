@@ -18,7 +18,9 @@ no warnings 'experimental::signatures';
 use feature 'signatures';
 
 our @ISA = qw(Exporter);
-our @EXPORT_OK = qw(get_www);
+our @EXPORT_OK = qw(get_www replace_file);
+
+use File::Copy qw(copy);
 
 use LWP::UserAgent;
 
@@ -57,6 +59,29 @@ sub get_www($url) {
     } else {
         die "Failed whilst contacting $url: " . $response->status_line;
     }
+}
+
+=head2 replace_file
+
+Safely replace the contents of a file. The new content is written to a
+temporary file alongside the target, the original is copied to C<$path.bak>,
+and the temporary file is then renamed over the original. File permissions
+of the original are preserved. Returns the path of the backup.
+
+=cut
+sub replace_file($path, $content) {
+    my $tmp = "$path.new.$$";
+    my $mode = (stat $path)[2];
+    open my $fh, '>:encoding(UTF-8)', $tmp or die "Could not open $tmp for writing: $!";
+    print $fh $content or die "Could not write to $tmp: $!";
+    close $fh or die "Could not close $tmp: $!";
+    chmod $mode & 07777, $tmp if defined $mode;
+    my $backup = "$path.bak";
+    if (-e $path) {
+        copy($path, $backup) or do { unlink $tmp; die "Could not back up $path to $backup: $!" };
+    }
+    rename $tmp, $path or do { unlink $tmp; die "Could not replace $path: $!" };
+    return $backup;
 }
 
 =head1 AUTHOR

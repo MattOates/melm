@@ -30,6 +30,8 @@ pod_coverage_ok('ELM', {trustme => [
 				    qr/morf_filter/,
 				    qr/disorder_filter/,
 				    qr/logic_filter/,
+				    qr/go_filter/,
+				    qr/organism_filter/,
 				    qr/library/,
 				    qr/anchor/,
 	    ]}, 'ELM well documented');
@@ -39,6 +41,7 @@ pod_coverage_ok('ELM::Library', {trustme => [
 					qr/elm_lib_path/,
 					qr/instances_version/,
 					qr/classes_version/,
+					qr/go_terms_version/,
 		]}, 'ELM::Library well documented');
 
 pod_coverage_ok('ELM::Anchor', {trustme => [

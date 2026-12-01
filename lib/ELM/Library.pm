@@ -112,7 +112,7 @@ Print out all of the ELM classes in a simple TSV format
 =cut
 sub list_classes($self) {
     my %elms = %{ $self->elms };
-    say "#Cached melm data for version $self->classes_version of the ELM classes library";
+    say "#Cached melm data for version " . $self->classes_version . " of the ELM classes library";
     say "#" . join "\t", 'Accession', 'Type', 'Name', 'Description', 'Regex', 'Expectation';
     foreach my $elm (keys %elms) {
         say "$elms{$elm}{accession}\t$elms{$elm}{type}\t$elm\t$elms{$elm}{description}\t$elms{$elm}{regex}\t$elms{$elm}{probability}";
@@ -126,7 +126,7 @@ Print out all of the ELM instances in a simple TSV format
 =cut
 sub list_instances($self) {
     my %elms = %{ $self->elms };
-    say "#Cached melm data for version $self->instances_version of the ELM instances library";
+    say "#Cached melm data for version " . $self->instances_version . " of the ELM instances library";
     say "#" . join "\t", 'Accession', 'Name', 'Primary UniProt Accession', 'Start', 'End', 'Sequence', 'Assignment Logic';
     foreach my $elm (keys %elms) {
         foreach my $instance (@{$elms{$elm}{instances}}) {

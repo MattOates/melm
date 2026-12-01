@@ -85,7 +85,7 @@ Soft mask regions of a protein that do not contain any plausible ELM motifs
 
 Soft mask all regions of a protein that contain less than two linear motif classes, accounting for known false positives
 
-           melm --num-motifs=2 --logic-filter human_proteins.fa > human_proteins_motif_rich.fa
+           melm --num-elms=2 --logic-filter human_proteins.fa > human_proteins_motif_rich.fa
 
 Mask all PTM sites with 'X' in a set of seqences
 

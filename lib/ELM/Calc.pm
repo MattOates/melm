@@ -17,6 +17,8 @@ use warnings;
 no warnings 'experimental::signatures';
 use feature 'signatures';
 
+use List::Util qw(min max);
+
 our @ISA = qw(Exporter);
 our @EXPORT_OK = qw(coverage any_overlap runencode);
 
