@@ -34,6 +34,11 @@ subtest 'first use fetches and parses the library once' => sub {
     $lib->update(force => 1);
     is fetches($ENV{MOCK_ELM_LOG}), 2, 'force => 1 downloads again';
 
+    open my $log, '<', $ENV{MOCK_ELM_LOG} or die $!;
+    my @urls = map { chomp; $_ } <$log>;
+    is scalar(@urls), 8, 'four ELM files fetched per update';
+    is_deeply [ grep { !m{^https://elm\.eu\.org/} } @urls ], [], 'every ELM download uses HTTPS';
+
     is $lib->classes_version, '1.4', 'classes version';
     is $lib->instances_version, '1.4', 'instances version (CRLF stripped)';
     is $lib->go_terms_version, '1.4', 'GO terms version';

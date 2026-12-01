@@ -44,7 +44,7 @@ sub get_www($url) {
         exit 1;
     }
     if ($url =~ /^https/ and not eval { require LWP::Protocol::https }) {
-        say STDERR 'Sorry $url requires HTTPS support and your Perl does not have LWP::Protocol::https installed.';
+        say STDERR "Sorry $url requires HTTPS support and your Perl does not have LWP::Protocol::https installed.";
         say STDERR 'Try `cpanm -i LWP::Protocol::https` to install this module.';
         say STDERR 'If you are running this code from an official release distribution please raise a GitHub issue.';
         exit 1;
