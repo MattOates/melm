@@ -9,6 +9,7 @@
    * Added unit and CLI tests
    * Fixed the ELM library being downloaded twice on first run with --update (and with --update -g on an old cache)
    * ELM cache is now written atomically, as sorted plain ASCII; version lines with CRLF endings are parsed correctly
+   * Bundled .elm.dat refreshed from the 2026-12-01 ELM download: 353 classes, 4277 instances, and now GO terms (was the 2016 snapshot with 251 classes and no GO data)
    * Faster assignment: regexes compiled once, false positive lookups cached per class, GO/organism filters checked once per class instead of per match, cheaper motif scoring
    * Replaced Travis CI with GitHub Actions (Perl 5.20-5.42 on Linux, plus macOS), coverage via Coveralls, and a job that builds and tests the CPAN distribution
    * Build.PL is now the single build file: AGPL-3 license (was wrongly LGPL-3), Perl 5.20 minimum, no author tooling forced on users; removed the stale Makefile.PL
