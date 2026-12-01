@@ -51,14 +51,19 @@ pub struct Assignment {
 struct Prepared<'a> {
     name: &'a str,
     regex: Regex,
-    cache: Cache,
     false_positives: std::collections::HashSet<&'a str>,
 }
 
+/// The compiled classes, shared read-only between threads. Each thread
+/// searches with its own `Caches` (the lazy DFAs' working state).
 pub struct Assigner<'a> {
     classes: Vec<Prepared<'a>>,
     filters: Filters,
 }
+
+/// One thread's search state: a lazy DFA cache per class, kept warm across
+/// all the sequences that thread handles
+pub struct Caches(Vec<Cache>);
 
 impl<'a> Assigner<'a> {
     /// Compile the regexes of every class passing the class level filters,
@@ -91,11 +96,9 @@ impl<'a> Assigner<'a> {
             } else {
                 Default::default()
             };
-            let cache = regex.create_cache();
             classes.push(Prepared {
                 name,
                 regex,
-                cache,
                 false_positives,
             });
         }
@@ -106,12 +109,27 @@ impl<'a> Assigner<'a> {
         self.classes.len()
     }
 
+    /// Fresh search state for one thread
+    pub fn caches(&self) -> Caches {
+        Caches(
+            self.classes
+                .iter()
+                .map(|c| c.regex.create_cache())
+                .collect(),
+        )
+    }
+
     /// All assignments for one sequence. `regions` are the ANCHOR (MoRF,
     /// disorder) regions when those filters are on.
-    pub fn assign(&mut self, sequence: &str, regions: &Regions) -> Vec<Assignment> {
+    pub fn assign(
+        &self,
+        caches: &mut Caches,
+        sequence: &str,
+        regions: &Regions,
+    ) -> Vec<Assignment> {
         let mut out = Vec::new();
-        for class in &mut self.classes {
-            for (start, end) in overlapping_matches(&class.regex, &mut class.cache, sequence) {
+        for (class, cache) in self.classes.iter().zip(caches.0.iter_mut()) {
+            for (start, end) in overlapping_matches(&class.regex, cache, sequence) {
                 let text = String::from_utf8_lossy(&sequence.as_bytes()[start..end]);
                 let text = text.as_ref();
                 if class.false_positives.contains(text) {

@@ -158,9 +158,13 @@ fn run(o: cli::Options) -> Result<(), Failure> {
         go_filter: o.go_filter.clone(),
         organism_filter: o.organism_filter.clone(),
     };
-    let mut assigner = Assigner::new(&library, filters);
+    let assigner = Assigner::new(&library, filters);
+    let threads = thread_count();
     if o.verbose {
-        eprintln!("Assigning {} ELM classes", assigner.class_count());
+        eprintln!(
+            "Assigning {} ELM classes using {threads} thread(s)",
+            assigner.class_count()
+        );
     }
 
     if o.assign {
@@ -174,62 +178,181 @@ fn run(o: cli::Options) -> Result<(), Failure> {
         }
     }
 
-    let threshold = o.num_elms.unwrap_or(1);
+    let job = Job {
+        options: &o,
+        library: &library,
+        assigner: &assigner,
+        anchor: &anchor,
+    };
     let mut gff_id = 1;
     for file in &o.files {
-        for mut record in fasta::read(file)? {
-            let regions = if o.morf_filter || o.disorder_filter {
-                anchor.predict(&record.sequence)?
-            } else {
-                Regions::default()
-            };
-            let assignments = assigner.assign(&record.sequence, &regions);
-            if o.assign {
-                for a in &assignments {
-                    if o.gff3 {
-                        let accession = library
-                            .elms
-                            .get(&a.elm)
-                            .map(|c| c.accession.as_str())
-                            .unwrap_or_default();
-                        writeln!(
-                            out,
-                            "{}\tmELM\tsequence_motif\t{}\t{}\t{}\t.\t.\tID={gff_id};Name={};Alias={accession}",
-                            record.id,
-                            a.start,
-                            a.end,
-                            assign::perl_number(a.prob),
-                            a.elm
-                        )?;
+        let records = fasta::read(file)?;
+        process_in_parallel(&job, &records, threads, |output| {
+            match output {
+                Output::Text(text) => out.write_all(text.as_bytes())?,
+                Output::Gff(lines) => {
+                    for (head, tail) in lines {
+                        writeln!(out, "{head}ID={gff_id};{tail}")?;
                         gff_id += 1;
-                    } else {
-                        writeln!(
-                            out,
-                            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
-                            record.id,
-                            a.elm,
-                            a.start,
-                            a.end,
-                            a.seq,
-                            assign::perl_number(a.prob),
-                            assign::perl_number(a.entropy),
-                            assign::perl_number(a.entropy_rate)
-                        )?;
                     }
                 }
-            } else {
-                let ranges = assign::collapse(
-                    record.sequence.len(),
-                    &assignments,
-                    threshold,
-                    !o.mask_motifs,
-                );
-                record.sequence = assign::mask(&record.sequence, &ranges, o.hard_mask);
-                fasta::write(&mut out, &record)?;
             }
-        }
+            Ok(())
+        })?;
     }
     Ok(out.flush()?)
+}
+
+/// Worker threads: MELM_THREADS if set, otherwise one per CPU
+fn thread_count() -> usize {
+    std::env::var("MELM_THREADS")
+        .ok()
+        .and_then(|n| n.trim().parse::<usize>().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()))
+}
+
+/// Everything a worker needs to process one sequence
+struct Job<'a> {
+    options: &'a cli::Options,
+    library: &'a Library,
+    assigner: &'a Assigner<'a>,
+    anchor: &'a anchor::Anchor,
+}
+
+/// A sequence's formatted output. GFF3 lines are split around the ID, which
+/// is numbered in output order when written.
+enum Output {
+    Text(String),
+    Gff(Vec<(String, String)>),
+}
+
+/// Assign (or mask) one sequence and format its output
+fn process(
+    job: &Job,
+    caches: &mut assign::Caches,
+    record: &fasta::Record,
+) -> Result<Output, String> {
+    let o = job.options;
+    let regions = if o.morf_filter || o.disorder_filter {
+        job.anchor.predict(&record.sequence)?
+    } else {
+        Regions::default()
+    };
+    let assignments = job.assigner.assign(caches, &record.sequence, &regions);
+    if o.assign && o.gff3 {
+        let lines = assignments
+            .iter()
+            .map(|a| {
+                let accession = job
+                    .library
+                    .elms
+                    .get(&a.elm)
+                    .map(|c| c.accession.as_str())
+                    .unwrap_or_default();
+                (
+                    format!(
+                        "{}\tmELM\tsequence_motif\t{}\t{}\t{}\t.\t.\t",
+                        record.id,
+                        a.start,
+                        a.end,
+                        assign::perl_number(a.prob)
+                    ),
+                    format!("Name={};Alias={accession}", a.elm),
+                )
+            })
+            .collect();
+        return Ok(Output::Gff(lines));
+    }
+    let mut text = String::new();
+    if o.assign {
+        use std::fmt::Write as _;
+        for a in &assignments {
+            let _ = writeln!(
+                text,
+                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                record.id,
+                a.elm,
+                a.start,
+                a.end,
+                a.seq,
+                assign::perl_number(a.prob),
+                assign::perl_number(a.entropy),
+                assign::perl_number(a.entropy_rate)
+            );
+        }
+    } else {
+        let ranges = assign::collapse(
+            record.sequence.len(),
+            &assignments,
+            o.num_elms.unwrap_or(1),
+            !o.mask_motifs,
+        );
+        let masked = fasta::Record {
+            sequence: assign::mask(&record.sequence, &ranges, o.hard_mask),
+            ..record.clone()
+        };
+        let mut bytes = Vec::new();
+        fasta::write(&mut bytes, &masked).map_err(|e| e.to_string())?;
+        text = String::from_utf8_lossy(&bytes).into_owned();
+    }
+    Ok(Output::Text(text))
+}
+
+/// Split the sequences between worker threads, each searching every ELM
+/// class with its own regex caches, and hand their outputs to `write` in
+/// input order (so output is the same whatever the number of threads).
+fn process_in_parallel(
+    job: &Job,
+    records: &[fasta::Record],
+    threads: usize,
+    mut write: impl FnMut(Output) -> Result<(), Failure>,
+) -> Result<(), Failure> {
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::mpsc;
+
+    let threads = threads.clamp(1, records.len().max(1));
+    let next = AtomicUsize::new(0);
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let (sender, receiver) = mpsc::channel::<(usize, Result<Output, String>)>();
+        for _ in 0..threads {
+            let sender = sender.clone();
+            let (next, stop) = (&next, &stop);
+            scope.spawn(move || {
+                let mut caches = job.assigner.caches();
+                while !stop.load(Ordering::Relaxed) {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(record) = records.get(i) else { break };
+                    if sender.send((i, process(job, &mut caches, record))).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        drop(sender);
+
+        // Write results in input order as they become available
+        let mut pending = BTreeMap::new();
+        let mut written = 0;
+        let mut result = Ok(());
+        for (i, output) in receiver {
+            if result.is_err() {
+                continue; // drain so workers can finish
+            }
+            pending.insert(i, output);
+            while let Some(output) = pending.remove(&written) {
+                written += 1;
+                result = output.map_err(Failure::from).and_then(&mut write);
+                if result.is_err() {
+                    stop.store(true, Ordering::Relaxed);
+                    break;
+                }
+            }
+        }
+        result
+    })
 }
 
 fn list_classes(out: &mut impl Write, library: &Library) -> io::Result<()> {

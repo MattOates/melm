@@ -52,6 +52,10 @@ pub fn write(out: &mut impl Write, record: &Record) -> io::Result<()> {
         writeln!(out, ">{} {}", record.id, record.description)?;
     }
     let bytes = record.sequence.as_bytes();
+    if bytes.is_empty() {
+        // BioPerl writes an empty sequence as a blank line
+        return out.write_all(b"\n");
+    }
     for chunk in bytes.chunks(60) {
         out.write_all(chunk)?;
         out.write_all(b"\n")?;
@@ -87,6 +91,15 @@ mod tests {
             String::from_utf8(out).unwrap(),
             format!(">x\n{}\nA\n", "A".repeat(60))
         );
+
+        let mut out = Vec::new();
+        let empty = Record {
+            id: "empty".into(),
+            description: String::new(),
+            sequence: String::new(),
+        };
+        write(&mut out, &empty).unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), ">empty\n\n");
     }
 
     #[test]

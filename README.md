@@ -10,7 +10,7 @@ ANCHOR can be used to attempt to limit motif assignment to those found in disord
 In v1.4.1 onwards mELM has moved to using a full class library and only fatpacking for release. This way the code is maintainable and reusable.
 If you wish to use ELM assignments in your own project you can now use the classes found in `lib/`.
 
-A Rust port with the same command line interface, and 8-16x faster, is being developed in [`rust/`](rust/README.md).
+A multi-threaded Rust port with the same command line interface, and many times faster, is being developed in [`rust/`](rust/README.md).
 
 Please make sure to cite the original ELM authors when using mELM results:
 
