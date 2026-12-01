@@ -1,4 +1,4 @@
-package ELM::Anchor v1.4.3;
+package ELM::Anchor v1.4.4;
 =encoding UTF-8
 =head1 NAME
 
@@ -6,7 +6,7 @@ ELM::Anchor - Class to wrap ANCHOR and get assignments
 
 =head1 VERSION
 
-Version v1.4.3
+Version v1.4.4
 
 =cut
 

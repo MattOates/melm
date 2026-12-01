@@ -1,4 +1,4 @@
-package ELM v1.4.3;
+package ELM v1.4.4;
 =encoding UTF-8
 =head1 NAME
 
@@ -6,7 +6,7 @@ ELM - Class to do analysis with the ELM regex library
 
 =head1 VERSION
 
-Version v1.4.3
+Version v1.4.4
 
 =cut
 

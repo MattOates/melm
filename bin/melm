@@ -129,6 +129,10 @@ B<Matt Oates> - I<mattoates@gmail.com>
 
 =head1 EDIT HISTORY
 
+2026-12-01
+   * v1.4.4: bug fixes (ANCHOR filters, logic filter, option parsing, overlapping motifs), speedups,
+     JSON library cache, refreshed bundled ELM data with GO terms. See CHANGES.md
+
 2022-06-10
    * Added GO data support and bumped the version for release
 
@@ -190,7 +194,7 @@ use ELM;
 use ELM::Utils qw(get_www replace_file);
 
 #Current version of the script
-our $VERSION = "v1.4.3";
+our $VERSION = "v1.4.4";
 
 #User options
 my $help;

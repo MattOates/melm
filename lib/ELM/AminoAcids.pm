@@ -1,4 +1,4 @@
-package ELM::AminoAcids v1.4.3;
+package ELM::AminoAcids v1.4.4;
 require Exporter;
 =encoding UTF-8
 =head1 NAME
@@ -7,7 +7,7 @@ ELM::AminoAcids - Functions for dealing with amino acid specific calculations
 
 =head1 VERSION
 
-Version v1.4.3
+Version v1.4.4
 
 =cut
 

@@ -1,4 +1,4 @@
-package ELM::Utils v1.4.3;
+package ELM::Utils v1.4.4;
 require Exporter;
 =encoding UTF-8
 =head1 NAME
@@ -7,7 +7,7 @@ ELM::Utils - Common helper functions
 
 =head1 VERSION
 
-Version v1.4.3
+Version v1.4.4
 
 =cut
 
