@@ -14,6 +14,6 @@ plan skip_all => "Test::CheckManifest $min_tcm required" if $@;
 
 # Ignore VCS files, coverage output and local Module::Build artifacts
 ok_manifest({filter => [
-    qr/\.git/, qr/cover_db/,
+    qr/\.git/, qr/cover_db/, qr{/local/}, # local/ is where CI installs CPAN dependencies
     qr{/_build/}, qr{/blib/}, qr{/Build(?:\.bat)?$}, qr{/MYMETA\.}, qr{/ELM-[^/]*$},
 ]});
