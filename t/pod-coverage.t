@@ -43,6 +43,7 @@ pod_coverage_ok('ELM::Library', {trustme => [
 					qr/classes_version/,
 					qr/go_terms_version/,
 					qr/updated/,
+					qr/legacy_lib_path/,
 		]}, 'ELM::Library well documented');
 
 pod_coverage_ok('ELM::Anchor', {trustme => [

@@ -23,8 +23,9 @@ sub fetches($log) {
 }
 
 my $home = tempdir(CLEANUP => 1);
-my $cache = File::Spec->catfile($home, '.elm.dat');
+my $cache = File::Spec->catfile($home, '.elm.json');
 local $ENV{MOCK_ELM_LOG} = File::Spec->catfile($home, 'fetches.log');
+local $ENV{HOME} = $home; # never pick up (or convert) a real ~/.elm.dat
 
 subtest 'first use fetches and parses the library once' => sub {
     my $lib = ELM::Library->new(elm_lib_path => $cache);

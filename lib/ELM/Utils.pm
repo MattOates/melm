@@ -39,8 +39,8 @@ sub get_www($url) {
     if (not eval { require LWP::UserAgent }) {
         say STDERR "On first execution and when updating melm requires your Perl installation to have LWP::UserAgent to contact ELM servers for data.";
         say STDERR "You might be able to install this module using `cpanm -i LWP::UserAgent`.";
-        say STDERR "Another alternative is to download the latest ELM data from the melm repository at: https://raw.githubusercontent.com/MattOates/melm/master/.elm.dat";
-        say STDERR "Place the .elm.dat file into your home directory: /Users/username (OSX), /home/username (Linux) or C:\\Users\\username (Windows)";
+        say STDERR "Another alternative is to download the latest ELM data from the melm repository at: https://raw.githubusercontent.com/MattOates/melm/master/.elm.json";
+        say STDERR "Place the .elm.json file into your home directory: /Users/username (OSX), /home/username (Linux) or C:\\Users\\username (Windows)";
         exit 1;
     }
     if ($url =~ /^https/ and not eval { require LWP::Protocol::https }) {

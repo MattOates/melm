@@ -2,8 +2,10 @@
 requires 'perl', '5.020';
 requires 'BioPerl', '1.7.2';
 requires 'Class::Tiny', '1.004';
+requires 'JSON::PP', '2.27';
 requires 'LWP::UserAgent', '6.15';
 requires 'Pod::Usage', '1.69';
+recommends 'Cpanel::JSON::XS', '4.0'; # much faster ELM library loading
 recommends 'LWP::Protocol::https', '6.06';
 
 on 'configure' => sub {

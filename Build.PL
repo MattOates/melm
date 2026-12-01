@@ -21,10 +21,13 @@ my $builder = Module::Build->new(
         'perl'           => '5.020',
         'BioPerl'        => '1.7.2',
         'Class::Tiny'    => '1.004',
+        'JSON::PP'       => '2.27',
         'LWP::UserAgent' => '6.15',
         'Pod::Usage'     => '1.69',
     },
     recommends          => {
+        # ~50x faster loading of the ELM library cache than core JSON::PP
+        'Cpanel::JSON::XS'     => '4.0',
         'LWP::Protocol::https' => '6.06',
     },
     # Author tooling (POD and coverage) lives in the cpanfile develop phase

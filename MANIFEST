@@ -1,4 +1,4 @@
-.elm.dat
+.elm.json
 .github/workflows/ci.yml
 bin/melm
 Build.PL
@@ -23,6 +23,7 @@ t/05-utils.t
 t/06-cli.t
 t/07-caching.t
 t/08-update.t
+t/09-cache-format.t
 t/lib/MockELMServer.pm
 t/lib/TestELM.pm
 t/manifest.t

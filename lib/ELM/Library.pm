@@ -20,9 +20,12 @@ use feature 'signatures';
 use ELM::Utils qw(get_www replace_file);
 
 use Cwd qw/abs_path/;
-use Data::Dumper;
-#Make eval of dump simpler
-$Data::Dumper::Terse=1;
+use JSON::PP ();
+use Safe;
+
+#Identifies the cache file format, bump format_version if the layout changes
+use constant CACHE_FORMAT         => 'melm-elm-library';
+use constant CACHE_FORMAT_VERSION => 1;
 
 use Class::Tiny qw(
     elms
@@ -30,7 +33,9 @@ use Class::Tiny qw(
     classes_version
     instances_version
     updated),{
-    elm_lib_path => sub { $ENV{HOME} . '/.elm.dat' }
+    elm_lib_path    => sub { $ENV{HOME} . '/.elm.json' },
+    #Pre JSON cache location, converted automatically on first use
+    legacy_lib_path => sub { $ENV{HOME} . '/.elm.dat' },
 };
 
 =head1 SYNOPSIS
@@ -67,28 +72,82 @@ sub exists($self) {
 
 =head2 load_elm_classes
 
-Load the cached ELM classes/instances data
+Load the cached ELM classes/instances data from the JSON cache at
+C<elm_lib_path> (F<~/.elm.json> by default). If there is no JSON cache but
+an older melm F<~/.elm.dat> cache exists it is converted to JSON. Otherwise
+a fresh library is downloaded from elm.eu.org.
 
 =cut
 sub load_elm_classes($self) {
     if ($self->exists) {
-        #Load the cached ELM classes/instances data
-        local $/; #slurp
-        open my $elm_fh, '<', $self->elm_lib_path;
-        my ($classes_version, $instances_version, $classes, $go_terms_version) =  @{ eval <$elm_fh> };
-        close $elm_fh;
-        $self->elms($classes);
-        $self->classes_version($classes_version);
-        $self->instances_version($instances_version);
-        if ($go_terms_version) {
-            $self->go_terms_version($go_terms_version);
-        } else {
-            say STDERR "Local ELM cache has no GO term data, run `melm --update` to fetch it"
-        }
+        $self->_set_from_cache($self->_read_cache($self->elm_lib_path), $self->elm_lib_path);
+    } elsif (defined $self->legacy_lib_path and -e $self->legacy_lib_path) {
+        my $legacy = $self->legacy_lib_path;
+        say STDERR "Converting the ELM library cache at $legacy to JSON at " . $self->elm_lib_path;
+        $self->_set_from_cache($self->_read_cache($legacy), $legacy);
+        $self->_write_cache();
+        say STDERR "Done, $legacy is no longer used and can be deleted";
     } else {
         say STDERR "Could not find an ELM library at " . $self->elm_lib_path . " so auto-fetching a fresh one for the first time";
         $self->update;
     }
+    say STDERR "Local ELM cache has no GO term data, run `melm --update` to fetch it"
+        unless $self->go_terms_version;
+}
+
+#JSON codec for the cache: the XS module is ~50x faster to load a full
+#library, JSON::PP (core Perl) is the fallback. Output is sorted and ASCII
+#only so it is stable to diff and safe whatever the descriptions contain.
+sub _json {
+    state $class = eval { require Cpanel::JSON::XS; 'Cpanel::JSON::XS' } // 'JSON::PP';
+    return $class->new->canonical->ascii->pretty;
+}
+
+#Read a cache file and return its contents as a hashref. Handles the JSON
+#format and, for converting old caches, the Data::Dumper format older melm
+#versions wrote. That is evaluated in a Safe compartment so it can only
+#build data structures, not run arbitrary code.
+sub _read_cache($self, $path) {
+    open my $fh, '<:raw', $path or die "Could not read ELM library $path: $!\n";
+    my $text = do { local $/; <$fh> };
+    close $fh;
+
+    my $data;
+    if ($text =~ /\A\s*\{/) {
+        $data = eval { _json()->decode($text) };
+    } else {
+        my $legacy = Safe->new->reval($text);
+        $data = { classes_version => $legacy->[0], instances_version => $legacy->[1],
+                  elms => $legacy->[2], go_terms_version => $legacy->[3] }
+            if ref $legacy eq 'ARRAY';
+    }
+    die "The ELM library at $path is unreadable or corrupt, delete it and run `melm --update`\n"
+        unless ref $data eq 'HASH' and ref $data->{elms} eq 'HASH';
+    die "The ELM library at $path was written by a newer melm, run `melm --update` or upgrade melm\n"
+        if ($data->{format_version} // 0) > CACHE_FORMAT_VERSION;
+    return $data;
+}
+
+sub _set_from_cache($self, $data, $path) {
+    $self->elms($data->{elms});
+    $self->classes_version($data->{classes_version});
+    $self->instances_version($data->{instances_version});
+    $self->go_terms_version($data->{go_terms_version});
+}
+
+#Atomically write the library to elm_lib_path as JSON
+sub _write_cache($self) {
+    my $json = _json()->encode({
+        format            => CACHE_FORMAT,
+        format_version    => CACHE_FORMAT_VERSION,
+        classes_version   => $self->classes_version,
+        instances_version => $self->instances_version,
+        go_terms_version  => $self->go_terms_version,
+        elms              => $self->elms,
+    });
+    replace_file($self->elm_lib_path, $json);
+    my $backup = $self->elm_lib_path . '.bak';
+    unlink $backup if -e $backup;
 }
 
 =head2 update
@@ -96,7 +155,7 @@ sub load_elm_classes($self) {
 Update the ELM definitions from elm.eu.org. The library is only downloaded
 once per process: if it has already been fetched (for example automatically
 because there was no local cache) calling this again does nothing unless
-C<< force => 1 >> is given. The cache file is replaced atomically, so a
+C<< force => 1 >> is given. The JSON cache file is replaced atomically, so a
 failed download never leaves a truncated library behind.
 
 =cut
@@ -106,11 +165,7 @@ sub update($self, %opt) {
     $self->_update_elm_classes();
     $self->_update_elm_instances();
     $self->_update_go_terms();
-    local $Data::Dumper::Sortkeys = 1; #Stable output so cache diffs are meaningful
-    local $Data::Dumper::Useqq = 1;    #Escape non-ASCII so the cache is plain ASCII
-    replace_file($self->elm_lib_path, Dumper([$self->classes_version, $self->instances_version, $self->elms, $self->go_terms_version]));
-    my $backup = $self->elm_lib_path . '.bak';
-    unlink $backup if -e $backup;
+    $self->_write_cache();
     $self->updated(1);
 }
 

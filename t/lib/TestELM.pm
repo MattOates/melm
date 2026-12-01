@@ -7,7 +7,7 @@ no warnings 'experimental::signatures';
 use feature 'signatures';
 use File::Temp qw(tempdir);
 use File::Spec;
-use Data::Dumper;
+use JSON::PP ();
 use Exporter 'import';
 
 our @EXPORT_OK = qw(fixture_elms write_fixture_library fixture_library fake_anchor);
@@ -38,12 +38,15 @@ sub fixture_elms {
     };
 }
 
-# Write a fixture library cache file in the same format ELM::Library uses
+# Write a fixture library cache file in the same JSON format ELM::Library uses
 sub write_fixture_library($dir, $elms = fixture_elms()) {
-    my $path = File::Spec->catfile($dir, '.elm.dat');
-    local $Data::Dumper::Terse = 1;
+    my $path = File::Spec->catfile($dir, '.elm.json');
     open my $fh, '>', $path or die "Could not write $path: $!";
-    print $fh Dumper(['1.4', '1.4', $elms, '1.4']);
+    print $fh JSON::PP->new->canonical->ascii->pretty->encode({
+        format => 'melm-elm-library', format_version => 1,
+        classes_version => '1.4', instances_version => '1.4', go_terms_version => '1.4',
+        elms => $elms,
+    });
     close $fh;
     return $path;
 }
