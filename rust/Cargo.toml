@@ -1,0 +1,21 @@
+[package]
+name = "melm"
+version = "1.4.4"
+edition = "2021"
+rust-version = "1.74"
+description = "Mask and assign ELM (Eukaryotic Linear Motif) classes in protein sequences"
+license = "AGPL-3.0-or-later"
+repository = "https://github.com/MattOates/melm"
+publish = false
+
+[dependencies]
+clap = { version = "4.5", default-features = false, features = ["std", "derive", "error-context"] }
+regex-automata = { version = "0.4", default-features = false, features = ["std", "syntax", "hybrid", "perf"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = { version = "2.12", default-features = false }
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true

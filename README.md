@@ -1,7 +1,7 @@
 mELM [![GitHub version](https://badge.fury.io/gh/MattOates%2Fmelm.svg)](https://badge.fury.io/gh/MattOates%2Fmelm)[![CI](https://github.com/MattOates/melm/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/MattOates/melm/actions/workflows/ci.yml)[![Coverage Status](https://coveralls.io/repos/github/MattOates/melm/badge.svg?branch=master)](https://coveralls.io/github/MattOates/melm?branch=master)
 ==================
 
-[⬇️ Download the latest release](https://github.com/MattOates/melm/releases/latest/download/melm) (a single file, just needs Perl 5.20+)
+[⬇️ Download the latest release, v1.4.4](https://github.com/MattOates/melm/releases/latest/download/melm) (a single file, just needs Perl 5.20+)
 
 mELM is a tool for masking or assigning Eukaryotic Linear Motifs to protein sequences. Both TSV/GFF3 output or FASTA is possible. 
 Essentially the tool is a CLI to the ELM.eu.org online resource with additional tools for dealing with short motif assignment within disordered regions.
@@ -9,6 +9,8 @@ ANCHOR can be used to attempt to limit motif assignment to those found in disord
 
 In v1.4.1 onwards mELM has moved to using a full class library and only fatpacking for release. This way the code is maintainable and reusable.
 If you wish to use ELM assignments in your own project you can now use the classes found in `lib/`.
+
+A multi-threaded Rust port with the same command line interface, and many times faster, is being developed in [`rust/`](rust/README.md).
 
 Please make sure to cite the original ELM authors when using mELM results:
 
@@ -32,7 +34,7 @@ If you have used mELM with ANCHOR predictions please cite the following:
 Usage
 =====
 
-        melm [h,v,u,U,c,i,a,G,E,X,m,n,C,P,l,t,M,D,d,g] <SEQ FILES...>
+        melm [h,v,u,U,c,i,a,G,E,X,m,n,C,P,l,t,M,D,d,g,o] <SEQ FILES...>
            -h, --help
                this message
            -v, --verbose
@@ -47,7 +49,7 @@ Usage
                get TSV output of all the ELM instances held in the melm cache
            -a, --assign
                do not mask sequences, instead output a TSV format of all the ELM assignments made per sequence
-           -G, -GFF3
+           -G, --GFF3
                produce GFF3 output when using --assign, useful if you wish to add this assignment to a genome browser or similar
            -E <>, --max-class-expect=<>
                filter out ELM classes based on their annotated expectation, bigger E means allow for more common motifs
@@ -112,7 +114,7 @@ License
 =======
 
            melm - Mask and assign ELM motifs in protein sequence libraries
-           (C) 2014-2022  Dr Matt E. Oates
+           (C) 2014-2026  Dr Matt E. Oates
 
            This program is free software: you can redistribute it and/or modify
            it under the terms of the GNU Affero General Public License as

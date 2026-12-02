@@ -36,3 +36,6 @@ local/
 
 # Fatpack release build (dev/build-fatpack.sh)
 .fatpack/
+
+# Rust build output
+rust/target/

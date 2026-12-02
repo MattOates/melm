@@ -82,3 +82,60 @@ jobs:
   fatpack:
     # The single-file melm attached to releases, smoke tested with only core Perl
     uses: ./.github/workflows/fatpack.yml
+
+  rust:
+    name: Rust melm (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+
+      - name: Format, lint and unit tests
+        working-directory: rust
+        run: |
+          cargo fmt --check
+          cargo clippy --release --all-targets -- -D warnings
+          cargo test --release
+
+      - name: Build
+        working-directory: rust
+        run: cargo build --release
+
+      - name: Download, mask and assign end to end
+        run: dev/exercise-melm.sh rust/target/release/melm
+
+  rust-parity:
+    name: Rust melm matches the Perl melm
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system libraries
+        run: sudo apt-get update && sudo apt-get install -y $BIOPERL_APT_DEPS
+
+      - uses: shogo82148/actions-setup-perl@v1
+        with:
+          perl-version: '5.42'
+          install-modules-with: cpanm
+          install-modules-args: --notest
+          enable-modules-cache: true
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+
+      - name: Build
+        working-directory: rust
+        run: cargo build --release
+
+      - name: Compare with the Perl melm
+        run: dev/compare-perl-rust.sh

@@ -1,3 +1,7 @@
+###v1.4.5 (unreleased)
+   * Copyright notices updated to 2014-2026; README usage section brought in line with melm --help (-o, --GFF3)
+   * Rust port of melm in rust/ with the same command line interface and output, sharing ~/.elm.json; about 10x faster single threaded, and multi-threaded over sequences (MELM_THREADS, default one per CPU): 34s in Perl vs 1s on 4 cores. Checked against the Perl version in CI (dev/compare-perl-rust.sh). Not yet part of releases
+
 ###v1.4.4 (2026-12-01)
    * Fixed ANCHOR MoRF/disorder filtering (-M/-D), which crashed; ANCHOR now runs once per sequence instead of once per ELM class
    * Fixed --logic-filter overwriting instance data and excluding true positive matches
