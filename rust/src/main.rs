@@ -72,7 +72,7 @@ fn run(o: cli::Options) -> Result<(), Failure> {
     if !(o.update || o.upgrade || o.list_classes || o.list_instances || !o.files.is_empty()) {
         writeln!(
             out,
-            "mELM version {VERSION} by Matt Oates (C) 2014-2022. Please provide some sequence files to mask or assign ELM motifs to."
+            "mELM version {VERSION} by Matt Oates (C) 2014-2026. Please provide some sequence files to mask or assign ELM motifs to."
         )?;
         out.write_all(cli::USAGE.as_bytes())?;
         return Ok(out.flush()?);

@@ -114,7 +114,7 @@ B<Matt Oates> - I<mattoates@gmail.com>
 =head1 LICENSE
 
     melm - Mask and assign ELM motifs in protein sequence libraries
-    (C) 2014-2022  Dr Matt E. Oates
+    (C) 2014-2026  Dr Matt E. Oates
 
     This program is free software: you can redistribute it and/or modify
     it under the terms of the GNU Affero General Public License as
@@ -255,7 +255,7 @@ my @fasta_files = @ARGV;
 #Print out some help if it was asked for or if no arguments were given.
 pod2usage(-exitstatus => 0, -verbose => 2) if $help;
 
-pod2usage(-exitstatus => 0, -verbose => 1, -msg => "mELM version $VERSION by Matt Oates (C) 2014-2022. Please provide some sequence files to mask or assign ELM motifs to.")
+pod2usage(-exitstatus => 0, -verbose => 1, -msg => "mELM version $VERSION by Matt Oates (C) 2014-2026. Please provide some sequence files to mask or assign ELM motifs to.")
     unless $update or $upgrade or $list_classes or $list_instances or scalar @fasta_files >= 1;
 
 #Constructing the library only reads the local cache, downloading is decided below
