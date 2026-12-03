@@ -71,13 +71,77 @@ copies have drifted.
    spacers that don't resemble each other, so self-similarity barely sees
    them. They're repeats of the *motif*, not of the sequence.
 
+## Motif-level clustering (`src/clusters.rs`, `melm-clusters`)
+
+Landing strips are repeats of a *motif*, not of the sequence, so this looks
+at where matches of one ELM class fall. Overlapping matches are merged into
+sites; every run of consecutive sites (spanning at most 1,500 residues) is
+scored by the Poisson tail of its sites against the class's expected match
+count over the span (exact per-position probabilities under the protein's
+composition, from `stats.rs`), keeping the best run; that best score is
+calibrated against 49 whole-protein and 49 block shuffles.
+
+    ./target/release/melm-clusters PROTEINS.fasta [--library LIB.json] [--benchmark]
+
+On the test proteins it recovers the landing strips periodicity missed:
+all 15 Eps15 and 21 Eps15R AP2-binding DPF sites, the 9 NRIP1 LxxLL boxes,
+all 9 PEX5 Pex14-binding WxxxF/Y instances, Pan1's LxxQxTG motifs (all 11
+annotated) and Nsp1's KPAFS FG repeats.
+
+**Benchmark** over the 2,728 ELM instance proteins (1 min 45 s on 4
+cores): 74,262 (protein, class) pairs with at least 3 sites, of which 153
+have at least 3 true positive instances (positives; pairs with none are
+negatives, 1-2 are left out).
+
+| score | AUC | AP | AUC, no MOD_N-GLC_1 | AP, no MOD_N-GLC_1 |
+|---|---|---|---|---|
+| number of sites | 0.465 | 0.002 | 0.444 | 0.001 |
+| sites / expected (whole protein) | 0.886 | 0.192 | 0.900 | 0.218 |
+| cluster score (best run's Poisson tail) | 0.893 | 0.096 | 0.920 | 0.103 |
+| shuffle p, whole protein | 0.857 | 0.007 | 0.879 | 0.007 |
+| shuffle p, block | 0.866 | 0.009 | 0.881 | 0.009 |
+
+AP's chance baseline is about 0.002. Raw counts are worse than chance:
+permissive patterns, not landing strips, have the most matches. The
+composition-corrected scores work well: the cluster score ranks best
+(AUC 0.92) and whole-protein enrichment has the best precision at the top
+(AP 0.22). For positives, 90-94% of annotated instances fall inside the
+best cluster, so it locates the strip. Shuffle p-values (floor 0.02 with 49
+shuffles) tie heavily, so they suit thresholding, not ranking.
+
+## How the two relate
+
+Comparing sequence periodicity with motif clustering on the same proteins
+suggests four classes:
+
+1. **Motifs inside cassettes**: a motif cluster within a repeat region,
+   recurring at its period (Nsp1 KPAFS every ~19 in the period 19 region;
+   Pan1 LxxQxTG sites 7 apart in the PQTTGMM cassette). The motif is part
+   of the duplicated unit.
+2. **Landing strips without sequence repeats**: the motif recurs, the
+   spacer doesn't (NRIP1 LxxLL, PEX5 WxxxF/Y; Eps15 DPF mostly, with one
+   short cassette-like stretch).
+3. **Repeats without motif enrichment**: folded tandem repeats (EH, TPR),
+   coiled-coil heptads, and unexplained low-complexity cassettes, which are
+   candidates for unannotated motifs.
+4. **One-off motifs** in or beside repeat regions, often where a unit
+   departs from the consensus.
+
+Different classes also co-cluster, either on the same residues (overlapping
+patterns, e.g. Eps15's AP2 DPF and BRCT SxxF both hitting SDPF: pattern
+redundancy) or interleaved on distinct sites (Nsp1 KPAFS and KPxEK:
+possibly multivalent binding of several partners).
+
+Ways to measure the relationship: overlap of cluster and repeat region;
+**phase coherence** (site positions modulo the period as angles, with a
+Rayleigh test: concentrated phases mean the motif sits at a fixed place in
+the unit); spacing as a multiple of the period; occupancy per unit once
+units are cut; and co-clustering split by shared versus distinct sites.
+
 ## Next steps
 
-- **Motif-level clustering, complementary to this:** for each ELM class,
-  is the number of matches in a window more than its composition-corrected
-  expectation (from `stats.rs`, a Poisson tail), and are they more regularly
-  spaced than chance? That targets landing strips directly, whatever the
-  spacer sequence.
+- **Join the two analyses** into one report per protein: phase coherence,
+  overlap, spacing against period and co-clustering, as above.
 - **Units and alignment for cassette regions:** wraparound dynamic
   programming against a profile of the detected period, to cut regions into
   units of varying length and align them.
