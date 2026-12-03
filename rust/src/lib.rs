@@ -7,4 +7,5 @@ pub mod assign;
 pub mod cli;
 pub mod fasta;
 pub mod library;
+pub mod repeats;
 pub mod stats;
