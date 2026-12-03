@@ -5,6 +5,7 @@
 pub mod anchor;
 pub mod assign;
 pub mod cli;
+pub mod clusters;
 pub mod fasta;
 pub mod library;
 pub mod repeats;
