@@ -3,15 +3,10 @@
 //! A Rust port of the Perl melm (bin/melm) with the same command line
 //! options and output, sharing the same ~/.elm.json ELM library cache.
 
-mod anchor;
-mod assign;
-mod cli;
-mod fasta;
-mod library;
-
-use assign::{Assigner, Filters, Regions};
 use clap::Parser;
-use library::Library;
+use melm::assign::{self, Assigner, Filters, Regions};
+use melm::library::{self, Library};
+use melm::{anchor, cli, fasta};
 use std::io::{self, BufWriter, Write};
 use std::process::ExitCode;
 

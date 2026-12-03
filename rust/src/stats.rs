@@ -1,0 +1,450 @@
+//! Statistics for ELM matches that only need the sequence itself.
+//!
+//! - **Pattern probability**: the exact probability that an ELM class's
+//!   pattern matches at a position of a random sequence with a given amino
+//!   acid composition. ELM patterns have no unbounded repeats, so this is a
+//!   finite dynamic program over the pattern's DFA. From it come expected
+//!   counts (E-values) for a whole sequence.
+//! - **Composition**: residue frequencies of a sequence or window, smoothed
+//!   towards the global background, so the same machinery gives
+//!   composition-aware (local) probabilities.
+//! - **Shuffle p-values**: how often the class still matches when the
+//!   window around a match is shuffled (composition preserved).
+//! - **Complexity**: Wootton-Federhen complexity of a window, as used by SEG.
+
+use crate::assign::amino_prob;
+use regex_automata::{
+    hybrid::dfa::{Cache as DfaCache, DFA},
+    hybrid::regex::{Cache as RegexCache, Regex},
+    nfa::thompson,
+    util::{start, syntax},
+    Anchored, Input,
+};
+use std::collections::HashMap;
+
+/// The 20 standard amino acids, the alphabet random sequences are drawn from
+pub const ALPHABET: &[u8; 20] = b"ACDEFGHIKLMNPQRSTVWY";
+
+/// A residue composition over `ALPHABET`, summing to 1
+pub type Composition = [f64; 20];
+
+/// melm's global background (eukaryotic SUPERFAMILY frequencies), renormalised
+pub fn global_composition() -> Composition {
+    let mut c = [0.0; 20];
+    for (i, &a) in ALPHABET.iter().enumerate() {
+        c[i] = amino_prob(a as char).unwrap_or(0.0);
+    }
+    normalise(c)
+}
+
+fn normalise(mut c: Composition) -> Composition {
+    let total: f64 = c.iter().sum();
+    if total > 0.0 {
+        c.iter_mut().for_each(|x| *x /= total);
+    }
+    c
+}
+
+fn alphabet_index(residue: u8) -> Option<usize> {
+    ALPHABET
+        .iter()
+        .position(|&a| a == residue.to_ascii_uppercase())
+}
+
+/// Composition of `residues`, with `pseudocount` residues' worth of `prior`
+/// added so short windows don't give zero probabilities
+pub fn composition(residues: &[u8], prior: &Composition, pseudocount: f64) -> Composition {
+    let mut c = [0.0; 20];
+    for &r in residues {
+        if let Some(i) = alphabet_index(r) {
+            c[i] += 1.0;
+        }
+    }
+    for i in 0..20 {
+        c[i] += pseudocount * prior[i];
+    }
+    normalise(c)
+}
+
+/// Probability of an ELM pattern matching at one position, for every number
+/// of residues remaining from that position to the end of the sequence
+#[derive(Debug, Clone)]
+pub struct PositionProbabilities {
+    /// match mass detected after consuming `k` residues (needs > k remaining)
+    detected: Vec<f64>,
+    /// mass that matches if the sequence ends after `k` residues (for `$`)
+    at_end: Vec<f64>,
+    /// probability with unlimited sequence remaining
+    pub unlimited: f64,
+}
+
+impl PositionProbabilities {
+    /// Probability of a match starting here when `remaining` residues are
+    /// left (including this one)
+    pub fn with_remaining(&self, remaining: usize) -> f64 {
+        let detected: f64 = self.detected.iter().take(remaining).sum();
+        detected + self.at_end.get(remaining).copied().unwrap_or(0.0)
+    }
+}
+
+/// Expected number of matches in a sequence of `length` residues, from the
+/// probabilities at its first residue and at every other residue
+pub fn expected_matches(
+    first: &PositionProbabilities,
+    rest: &PositionProbabilities,
+    length: usize,
+) -> f64 {
+    if length == 0 {
+        return 0.0;
+    }
+    let mut expected = first.with_remaining(length);
+    // Every position at least as far from the end as the pattern's longest
+    // match has the unlimited probability
+    let longest = rest.detected.len().max(rest.at_end.len());
+    for remaining in 1..length {
+        expected += if remaining > longest {
+            rest.unlimited
+        } else {
+            rest.with_remaining(remaining)
+        };
+    }
+    expected
+}
+
+/// An ELM pattern compiled for probability calculations and shuffling
+pub struct PatternModel {
+    dfa: DFA,
+    regex: Regex,
+}
+
+/// Per-thread working state for a `PatternModel`
+pub struct ModelCache {
+    dfa: DfaCache,
+    regex: RegexCache,
+}
+
+impl PatternModel {
+    pub fn new(pattern: &str) -> Result<PatternModel, String> {
+        let syntax = syntax::Config::new().unicode(false).utf8(false);
+        let thompson = thompson::Config::new().utf8(false);
+        let dfa = DFA::builder()
+            .syntax(syntax)
+            .thompson(thompson.clone())
+            .configure(DFA::config().cache_capacity(16 << 20))
+            .build(pattern)
+            .map_err(|e| e.to_string())?;
+        let regex = Regex::builder()
+            .syntax(syntax)
+            .thompson(thompson)
+            .build(pattern)
+            .map_err(|e| e.to_string())?;
+        Ok(PatternModel { dfa, regex })
+    }
+
+    pub fn cache(&self) -> ModelCache {
+        ModelCache {
+            dfa: self.dfa.create_cache(),
+            regex: self.regex.create_cache(),
+        }
+    }
+
+    /// Match probabilities at a position, for a sequence drawn from
+    /// `background`. `at_start` is whether the position is the first residue
+    /// (only there can `^` match).
+    pub fn position_probabilities(
+        &self,
+        cache: &mut ModelCache,
+        background: &Composition,
+        at_start: bool,
+    ) -> PositionProbabilities {
+        let config = start::Config::new()
+            .anchored(Anchored::Yes)
+            .look_behind(if at_start { None } else { Some(b'A') });
+        let start = self
+            .dfa
+            .start_state(&mut cache.dfa, &config)
+            .expect("start state");
+        let mut detected = Vec::new();
+        let mut at_end = Vec::new();
+        let mut states = HashMap::from([(start, 1.0_f64)]);
+        // DFA match states are reported one transition late: reading residue
+        // k+1 into a match state means a match of length k was found.
+        while !states.is_empty() && detected.len() < 10_000 {
+            let mut end_mass = 0.0;
+            let mut found = 0.0;
+            let mut next = HashMap::with_capacity(states.len());
+            for (&state, &mass) in &states {
+                let eoi = self.dfa.next_eoi_state(&mut cache.dfa, state).expect("eoi");
+                if eoi.is_match() {
+                    end_mass += mass;
+                }
+                for (i, &residue) in ALPHABET.iter().enumerate() {
+                    let p = mass * background[i];
+                    if p == 0.0 {
+                        continue;
+                    }
+                    let to = self
+                        .dfa
+                        .next_state(&mut cache.dfa, state, residue)
+                        .expect("next");
+                    if to.is_match() {
+                        found += p;
+                    } else if !to.is_dead() {
+                        *next.entry(to).or_insert(0.0) += p;
+                    }
+                }
+            }
+            at_end.push(end_mass);
+            detected.push(found);
+            states = next;
+        }
+        let unlimited = detected.iter().sum();
+        PositionProbabilities {
+            detected,
+            at_end,
+            unlimited,
+        }
+    }
+
+    /// Expected number of matches (overlapping, one per start position) in a
+    /// sequence of `length` residues drawn from `background`
+    pub fn expected_matches(
+        &self,
+        cache: &mut ModelCache,
+        background: &Composition,
+        length: usize,
+    ) -> f64 {
+        let first = self.position_probabilities(cache, background, true);
+        let rest = self.position_probabilities(cache, background, false);
+        expected_matches(&first, &rest, length)
+    }
+
+    /// Shuffle p-value: the fraction of `shuffles` in which the pattern
+    /// still matches somewhere in `window` (a range of `sequence`) after the
+    /// window's residues are shuffled, with add-one smoothing. The rest of
+    /// the sequence is left in place so `^`/`$` keep their meaning.
+    pub fn shuffle_pvalue(
+        &self,
+        cache: &mut ModelCache,
+        sequence: &[u8],
+        window: std::ops::Range<usize>,
+        shuffles: u32,
+        rng: &mut Rng,
+    ) -> f64 {
+        let mut haystack = sequence.to_vec();
+        let mut hits = 0u32;
+        for _ in 0..shuffles {
+            rng.shuffle(&mut haystack[window.clone()]);
+            let input = Input::new(&haystack[..]).range(window.clone());
+            if let Ok(Some(_)) = self.regex.try_search(&mut cache.regex, &input) {
+                hits += 1;
+            }
+        }
+        (hits as f64 + 1.0) / (shuffles as f64 + 1.0)
+    }
+}
+
+/// Wootton-Federhen complexity (as in SEG) of `residues`: the per-residue
+/// log (base 20) of the number of sequences with the same composition.
+/// 0 for a homopolymer, approaching 1 for maximally diverse sequence.
+pub fn complexity(residues: &[u8]) -> f64 {
+    let mut counts = [0usize; 20];
+    let mut n = 0;
+    for &r in residues {
+        if let Some(i) = alphabet_index(r) {
+            counts[i] += 1;
+            n += 1;
+        }
+    }
+    if n == 0 {
+        return 0.0;
+    }
+    let ln_fact = |k: usize| (1..=k).map(|i| (i as f64).ln()).sum::<f64>();
+    let ln_ways = ln_fact(n) - counts.iter().map(|&c| ln_fact(c)).sum::<f64>();
+    ln_ways / (n as f64 * 20f64.ln())
+}
+
+/// Small, fast, seedable PRNG (SplitMix64) so results are reproducible
+pub struct Rng(u64);
+
+impl Rng {
+    pub fn new(seed: u64) -> Rng {
+        Rng(seed)
+    }
+    pub fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+    /// Uniform in 0..n
+    pub fn below(&mut self, n: usize) -> usize {
+        ((self.next_u64() as u128 * n as u128) >> 64) as usize
+    }
+    /// Fisher-Yates shuffle
+    pub fn shuffle<T>(&mut self, items: &mut [T]) {
+        for i in (1..items.len()).rev() {
+            items.swap(i, self.below(i + 1));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn uniform() -> Composition {
+        [0.05; 20]
+    }
+
+    fn close(a: f64, b: f64) -> bool {
+        (a - b).abs() < 1e-12 * a.abs().max(b.abs()).max(1e-300)
+    }
+
+    #[test]
+    fn fixed_length_pattern_probability() {
+        // P..P: probability is P(P)^2 once at least 4 residues remain
+        let model = PatternModel::new("P..P").unwrap();
+        let mut cache = model.cache();
+        let probs = model.position_probabilities(&mut cache, &uniform(), false);
+        assert!(close(probs.unlimited, 0.05 * 0.05));
+        assert!(close(probs.with_remaining(4), 0.05 * 0.05));
+        assert_eq!(probs.with_remaining(3), 0.0);
+    }
+
+    #[test]
+    fn classes_and_alternation_sum_their_strings() {
+        let model = PatternModel::new("[KR]|AA").unwrap();
+        let mut cache = model.cache();
+        let p = model
+            .position_probabilities(&mut cache, &uniform(), false)
+            .unlimited;
+        // K or R (0.1), or A then A (0.0025)
+        assert!(close(p, 0.1 + 0.05 * 0.05));
+    }
+
+    #[test]
+    fn variable_gaps_count_each_start_once() {
+        // K.{0,2}R matches if R is 1, 2 or 3 after K: 1 - (1-q)^3 given K
+        let model = PatternModel::new("K.{0,2}R").unwrap();
+        let mut cache = model.cache();
+        let p = model
+            .position_probabilities(&mut cache, &uniform(), false)
+            .unlimited;
+        assert!(close(p, 0.05 * (1.0 - 0.95f64.powi(3))));
+    }
+
+    #[test]
+    fn anchors() {
+        let model = PatternModel::new("^M").unwrap();
+        let mut cache = model.cache();
+        assert!(close(
+            model
+                .position_probabilities(&mut cache, &uniform(), true)
+                .unlimited,
+            0.05
+        ));
+        assert_eq!(
+            model
+                .position_probabilities(&mut cache, &uniform(), false)
+                .unlimited,
+            0.0
+        );
+
+        let model = PatternModel::new("[KR].$").unwrap();
+        let mut cache = model.cache();
+        let probs = model.position_probabilities(&mut cache, &uniform(), false);
+        assert!(close(probs.with_remaining(2), 0.1));
+        assert_eq!(probs.with_remaining(3), 0.0);
+        assert_eq!(probs.unlimited, 0.0);
+    }
+
+    #[test]
+    fn expected_matches_sum_positions() {
+        let model = PatternModel::new("P..P").unwrap();
+        let mut cache = model.cache();
+        // 7 start positions in a 10 residue sequence can fit P..P
+        assert!(close(
+            model.expected_matches(&mut cache, &uniform(), 10),
+            7.0 * 0.0025
+        ));
+        let model = PatternModel::new("[KR].$").unwrap();
+        let mut cache = model.cache();
+        assert!(close(
+            model.expected_matches(&mut cache, &uniform(), 10),
+            0.1
+        ));
+    }
+
+    #[test]
+    fn matches_a_simulation() {
+        // Monte Carlo check of a pattern like ELM's, under a skewed composition
+        let pattern = "[ST].{0,2}[^P][DE]";
+        let model = PatternModel::new(pattern).unwrap();
+        let mut cache = model.cache();
+        let mut bg = uniform();
+        bg[15] = 0.2; // S
+        let bg = normalise(bg);
+        let exact = model
+            .position_probabilities(&mut cache, &bg, false)
+            .unlimited;
+        let re = crate::assign::compile(&format!("^(?:{pattern})")).unwrap();
+        let mut rc = re.create_cache();
+        let mut rng = Rng::new(7);
+        let draw = |rng: &mut Rng| {
+            let u = (rng.next_u64() >> 11) as f64 / (1u64 << 53) as f64;
+            let mut acc = 0.0;
+            for (i, p) in bg.iter().enumerate() {
+                acc += p;
+                if u < acc {
+                    return ALPHABET[i];
+                }
+            }
+            ALPHABET[19]
+        };
+        let trials = 200_000;
+        let mut hits = 0;
+        for _ in 0..trials {
+            let s: Vec<u8> = (0..10).map(|_| draw(&mut rng)).collect();
+            if re
+                .try_search(&mut rc, &Input::new(&s[..]))
+                .unwrap()
+                .is_some()
+            {
+                hits += 1;
+            }
+        }
+        let simulated = hits as f64 / trials as f64;
+        let se = (exact * (1.0 - exact) / trials as f64).sqrt();
+        assert!(
+            (simulated - exact).abs() < 5.0 * se,
+            "exact {exact} simulated {simulated}"
+        );
+    }
+
+    #[test]
+    fn composition_and_complexity() {
+        let c = composition(b"PPPP", &uniform(), 0.0);
+        assert!(close(c[12], 1.0));
+        let c = composition(b"PPPP", &uniform(), 4.0);
+        assert!(close(c[12], (4.0 + 0.2) / 8.0));
+        assert_eq!(complexity(b"PPPPPPPP"), 0.0);
+        assert!(complexity(b"ACDEFGHIKL") > complexity(b"AAAAAKKKKK"));
+    }
+
+    #[test]
+    fn shuffling_keeps_composition_and_anchors() {
+        let model = PatternModel::new("^MK").unwrap();
+        let mut cache = model.cache();
+        let mut rng = Rng::new(1);
+        // Window away from the start: ^ can never match, p = 1/(n+1)
+        let p = model.shuffle_pvalue(&mut cache, b"AAAAMKAAAA", 3..8, 99, &mut rng);
+        assert!(close(p, 0.01));
+        let model = PatternModel::new("PP").unwrap();
+        let mut cache = model.cache();
+        // All P window: every shuffle matches
+        let p = model.shuffle_pvalue(&mut cache, b"AAPPPPAA", 2..6, 99, &mut rng);
+        assert!(close(p, 1.0));
+    }
+}

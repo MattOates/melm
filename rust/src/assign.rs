@@ -246,7 +246,7 @@ pub fn any_overlap(start: usize, end: usize, regions: &[(usize, usize)]) -> bool
 /// Amino acid frequencies used for expectation scoring, from all eukaryotic
 /// sequences in the SUPERFAMILY database. Ambiguity codes are the sum of the
 /// residues they stand for, X is certain.
-fn amino_prob(amino: char) -> Option<f64> {
+pub fn amino_prob(amino: char) -> Option<f64> {
     Some(match amino {
         'A' => 0.074253,
         'C' => 0.009697,
