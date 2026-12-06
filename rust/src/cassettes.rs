@@ -785,7 +785,7 @@ pub fn cartoon(
         .fold(0.5, f64::max);
     out += &format!(
         "{}{}\n",
-        label("conservation (bits)"),
+        label("agreement (bits)"),
         alignment
             .columns
             .iter()

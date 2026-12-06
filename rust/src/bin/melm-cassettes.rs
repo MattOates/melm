@@ -14,7 +14,7 @@
 //!    --include-ordered). Cassettes are cut into units by wraparound
 //!    alignment, and each ELM class with sites in them is placed in the unit:
 //!    periodic, degenerate, unit-specific or scattered, with occupancy, phase
-//!    coherence (alignment and modulo), spacing and conservation, plus a text
+//!    coherence (alignment and modulo), spacing and agreement across units, plus a text
 //!    cartoon of the aligned units. Coiled coils report the heptad position
 //!    of modification (MOD_) sites.
 //! 4. Clusters of one ELM class (landing strips), calibrated on block
@@ -266,16 +266,21 @@ struct MotifArray {
 }
 
 impl MotifArray {
-    /// Sequence of the flanks conserved, structural context conserved
+    /// Whether the flanking sequence and the structural context repeat
+    /// across the copies (within this protein, not between species)
     fn kind(&self) -> &'static str {
         match (
             self.flank_p <= ARRAY_FLANK_P,
             self.structure_p <= ARRAY_FLANK_P,
         ) {
-            (true, true) => "motif, flanking sequence and structural context conserved",
-            (false, true) => "motif and structural context conserved, sequence not",
-            (true, false) => "motif and flanking sequence conserved, structural context not",
-            (false, false) => "motif only (neither flanking sequence nor structure conserved)",
+            (true, true) => "motif, flanking sequence and structural context repeat across copies",
+            (false, true) => "motif and structural context repeat across copies, sequence does not",
+            (true, false) => {
+                "motif and flanking sequence repeat across copies, structural context does not"
+            }
+            (false, false) => {
+                "motif only repeats (flanking sequence and structural context do not)"
+            }
         }
     }
 }
@@ -407,7 +412,7 @@ fn motif_array(
     // Structural context: propensity tracks in 2 bins of 4 residues each
     // side of each site
     let (structure_dispersion, structure_null, structure_p) =
-        melm::context::conserved(tracks, &anchors, lo, hi, 2, rng, 200);
+        melm::context::shared(tracks, &anchors, lo, hi, 2, rng, 200);
     // Consensus: a residue at half the column, a pair of like residues at
     // 60%, else x
     let groups: [&[u8]; 6] = [b"DE", b"KR", b"ST", b"NQ", b"ILVM", b"FYW"];
@@ -1976,7 +1981,7 @@ fn render(r: &ProteinReport) -> String {
                 "col",
                 "modulo p",
                 "space",
-                "cons"
+                "agree"
             );
             for (m, expected) in &c.motifs {
                 let _ = writeln!(
@@ -2087,7 +2092,7 @@ fn render(r: &ProteinReport) -> String {
             );
             let _ = writeln!(
                 out,
-                "{:<26} {}: flanking sequence {:.2} bits (p {:.3}), structural context dispersion {:.2} vs {:.2} at random (p {:.3})",
+                "{:<26} {}: flanking sequence shared {:.2} bits (p {:.3}), structural context spread {:.2} vs {:.2} at random positions (p {:.3})",
                 "",
                 a.kind(),
                 a.flank_information,

@@ -181,14 +181,14 @@ Joins both analyses, per protein and per cassette:
      `DPFxxSDPF`, are coherent at harmonic 2), Bonferroni corrected; from
      the alignment and, for comparison, from position modulo the period
      (which loses the phase once unit lengths vary);
-   - **spacing** in periods, and **conservation** of the covered columns
+   - **spacing** in periods, and **agreement across units** of the covered columns
      relative to the cassette;
    - **kind**: periodic (coherent, at least half the units), degenerate
      (coherent, 20-50%), unit variant (coherent, a small subset: a unit
      subtype, like the CTD's lysine-containing distal heptads), unit-specific
      (one or two units: one-offs) or scattered. Coherence also accepts very
      tight phase (R ≥ 0.9, p ≤ 0.05), since short cassettes have little power.
-   A text cartoon shows consensus, conservation, occupancy, insertion hot
+   A text cartoon shows consensus, agreement across units, occupancy, insertion hot
    spots, a coverage track per motif class and the units laid out by
    column; `dev/plot-cassette.py` draws the same as a figure.
 4. **Motif clusters** (block-shuffle p ≤ 0.05, in disordered or
@@ -218,6 +218,12 @@ Examples from the test proteins:
   candidate for an unannotated one.
 
 ## Two kinds of motif repetition: repeat cassettes and motif-anchored arrays
+
+Every comparison here is *within one protein*: between the copies of a
+unit or motif, or against random positions in the same protein. "Shared"
+or "repeated" means preserved across the copies in this protein, not
+conserved between species. Evolutionary conservation is a separate
+question that needs orthologues.
 
 Proteins hold motifs repeatedly in two different ways, and the report
 calls them separately:
@@ -299,17 +305,17 @@ Each array is described by:
 
 - **Spacing**: regular, in close runs separated by longer gaps (e.g. DPF
   pairs), or irregular, with the gap range.
-- **Flank conservation**: the 6 residues before and after each site,
+- **Flanking sequence shared across copies**: the 6 residues before and after each site,
   scored as mean column information against the same number of anchors
-  placed at random in the same stretch (200 draws). The array is "motif
-  with conserved flanks" at p ≤ 0.05, otherwise "motif only" (flanks not
-  conserved), which is the selective-maintenance case. A flank consensus is
-  shown, and with conserved flanks, any sites whose flanks are unlike the
+  placed at random in the same stretch (200 draws). Below p ≤ 0.05 the
+  flanking sequence counts as repeated across the copies. A flank consensus is
+  shown, and when flanks are shared, any sites whose flanks are unlike the
   rest.
 - **Shared sites**: classes whose arrays mostly share sites are listed
   once ("same sites as ...").
-- **Structural context** (`src/context.rs`): whether the physico-chemistry
-  around the sites is conserved even where the residues are not. The
+- **Structural context shared across copies** (`src/context.rs`): whether
+  the physico-chemistry around the sites repeats from copy to copy even
+  where the residues do not. The
   per-residue tracks are Kyte-Doolittle hydropathy, charge, helix
   propensity (Pace & Scholtz), strand propensity (Chou & Fasman), Pro/Gly
   and predicted disorder, standardised over the protein. Each is averaged
@@ -329,10 +335,10 @@ Together these give the classification:
 
 | | motifs | sequence | structure |
 |---|---|---|---|
-| **repeat cassette** | repeat in phase | units align | aligned with the units |
-| **array: structural context conserved, sequence not** | repeat | flanks not conserved | conserved |
-| **array: flanking sequence conserved** | repeat | flanks conserved | either |
-| **array: motif only** | repeat | not conserved | not conserved: selective maintenance in disorder |
+| **repeat cassette** | repeat in phase | the sequence repeats: units align | repeats with the units |
+| **array: structure repeats, sequence does not** | repeat | flanks differ between copies | repeats across copies |
+| **array: flanking sequence repeats** | repeat | flanks repeat (an extended motif); linkers do not | either |
+| **array: motif only** | repeat | does not repeat | does not repeat: motifs maintained in otherwise unrelated disorder |
 
 For cassettes, structure is not tested separately. Propensities computed
 from the same residues that align would agree by construction, so a real
@@ -344,9 +350,9 @@ On the ELM proteins there are 87 arrays with mostly disordered sites:
 | class | arrays |
 |---|---|
 | motif only | 71 |
-| flanking sequence conserved, structural context not | 13 |
-| flanking sequence and structural context conserved | 2 (ANK2's Pin1 sites, an RGG array) |
-| structural context conserved, sequence not | 1 (YEN1's Cdc14 SPxK sites) |
+| flanking sequence repeats, structural context does not | 13 |
+| flanking sequence and structural context repeat | 2 (ANK2's Pin1 sites, an RGG array) |
+| structural context repeats, sequence does not | 1 (YEN1's Cdc14 SPxK sites) |
 
 YEN1's sites have hydrophobic/basic flanks around varied residues
 (`[ILVM][KR]S SPLK R..[ILVM]`); Yen1 is a known Cdc14 substrate. The RGG
@@ -356,12 +362,12 @@ the rule could do with exempting tracts whose unit carries an in-phase ELM.
 
 Arrays appear in a report section and the linear summary, in the JSON, and
 in the plot as a dark blue cluster span. On the ELM proteins, **114 arrays
-in 104 proteins**, 18 with conserved flanks. The commonest classes are
+in 104 proteins**, 18 with flanking sequence shared across copies. The commonest classes are
 DOC_WW_Pin1_4 (12), the CDC14/CDK SPxK sites (15), N-glycosylation sites
 (6), and LIG_SH2_CRK, profilin, EVH1 and EH (NPF) ligands (5 each).
 
 **Eps15R shows both kinds.** Its AP2 region (599-841) is an array: 21 DPF
-sites in close runs, with flanks mildly conserved (p 0.03). Within it, the
+sites in close runs, with flanking sequence mildly shared across copies (p 0.03). Within it, the
 densest stretch (611-649, `DPF[KQ]xxDPF[KG]x` x 4) is a genuine
 11-residue repeat cassette with AP2 in phase. The BRCT, USP7 and other
 clusters in the region ride on the same sites.

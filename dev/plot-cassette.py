@@ -7,7 +7,7 @@ A *_architecture.json file is drawn as an end-to-end schematic of the
 protein: predicted disorder, cassettes coloured by group with their unit
 boundaries, coiled coils, and the strongest motif clusters with their sites.
 
-For each cassette: conservation (bits) and occupancy per column of the
+For each cassette: agreement across units (bits) and occupancy per column of the
 aligned repeat unit, insertion hot spots, and the units laid out by column
 with each ELM class's sites coloured, so periodic motifs show as coloured
 columns and one-offs as isolated patches. Needs matplotlib.
@@ -49,7 +49,7 @@ def plot(doc, path):
     xs = range(period)
     info = [c["information"] for c in columns]
     occupancy = [c["occupancy"] for c in columns]
-    top.bar(xs, info, color="#555555", width=0.8, label="conservation (bits)")
+    top.bar(xs, info, color="#555555", width=0.8, label="agreement across units (bits)")
     ax2 = top.twinx()
     ax2.plot(xs, occupancy, color="#e07b00", marker=".", lw=1, label="occupancy")
     ax2.set_ylim(0, 1.05)
@@ -225,8 +225,8 @@ def plot_architecture(doc, path, region=None):
         ax.plot([max(cl["start"], lo), min(cl["end"], hi)], [y, y], color="#1f4e9c" if array else "#999999", linewidth=4 if array else 2.5, solid_capstyle="butt")
         if array:
             seq_ok, struct_ok = array["flank_p"] <= 0.05, array.get("structure_p", 1) <= 0.05
-            short = "array: " + {(True, True): "sequence + structure conserved", (False, True): "structure conserved, sequence not",
-                                 (True, False): "flanking sequence conserved", (False, False): "motif only"}[(seq_ok, struct_ok)]
+            short = "array: " + {(True, True): "flanks + structure repeat", (False, True): "structure repeats, sequence not",
+                                 (True, False): "flanking sequence repeats", (False, False): "motif only"}[(seq_ok, struct_ok)]
             ax.text(max(cl["start"], lo), y + 0.26, short, ha="left", va="bottom", fontsize=6, color="#1f4e9c")
         for start, end in cl["sites"]:
             if inside(start, end):

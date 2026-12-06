@@ -4,8 +4,8 @@
 //! the context around a set of sites is more alike than around random
 //! anchor points in the same stretch.
 //!
-//! This asks whether the *structure* around repeated motifs is conserved
-//! when their *sequence* is not: different residues with the same
+//! This asks whether the *structure* around a protein's repeated motifs
+//! repeats across the copies when their *sequence* does not: different residues with the same
 //! physico-chemistry give similar tracks.
 
 use crate::disorder::kyte_doolittle;
@@ -168,7 +168,7 @@ pub fn dispersion(tracks: &[Vec<f64>], sites: &[(usize, usize)], bins: usize) ->
 /// more alike than around as many anchors placed at random in `lo..=hi`
 /// (with the sites' lengths)? Returns the observed dispersion, the null
 /// mean and the p-value.
-pub fn conserved(
+pub fn shared(
     tracks: &[Vec<f64>],
     sites: &[(usize, usize)],
     lo: usize,
@@ -252,28 +252,28 @@ mod tests {
     }
 
     #[test]
-    fn same_physico_chemistry_different_residues_is_conserved() {
+    fn same_physico_chemistry_different_residues_is_shared() {
         let mut rng = Rng::new(11);
         // Hydrophobic before, acidic after, residues varied
         let (seq, sites) = build(&mut rng, Some(b"ILVF"), Some(b"DE"));
         let t = tracks(&seq, &vec![0.9; seq.len()]);
-        let (_, _, p) = conserved(&t, &sites, sites[0].0, sites[7].1, 2, &mut rng, 200);
+        let (_, _, p) = shared(&t, &sites, sites[0].0, sites[7].1, 2, &mut rng, 200);
         assert!(p <= 0.01, "p {p}");
-        // Flanks from the background: not conserved
+        // Flanks from the background: not shared
         let (seq, sites) = build(&mut rng, None, None);
         let t = tracks(&seq, &vec![0.9; seq.len()]);
-        let (_, _, p) = conserved(&t, &sites, sites[0].0, sites[7].1, 2, &mut rng, 200);
+        let (_, _, p) = shared(&t, &sites, sites[0].0, sites[7].1, 2, &mut rng, 200);
         assert!(p > 0.05, "p {p}");
     }
 
     #[test]
-    fn background_flanks_are_called_conserved_at_about_the_nominal_rate() {
+    fn background_flanks_are_called_shared_at_about_the_nominal_rate() {
         let mut rng = Rng::new(5);
         let calls = (0..100)
             .filter(|_| {
                 let (seq, sites) = build(&mut rng, None, None);
                 let t = tracks(&seq, &vec![0.9; seq.len()]);
-                conserved(&t, &sites, sites[0].0, sites[7].1, 2, &mut rng, 100).2 <= 0.05
+                shared(&t, &sites, sites[0].0, sites[7].1, 2, &mut rng, 100).2 <= 0.05
             })
             .count();
         assert!(calls <= 12, "{calls} of 100 at p <= 0.05");
