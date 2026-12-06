@@ -18,7 +18,7 @@
 //!   position of any site reported.
 
 use crate::repeats::Matrix;
-use crate::stats::{global_composition, ALPHABET};
+use crate::stats::{global_composition, Rng, ALPHABET};
 use std::f64::consts::PI;
 
 fn index(residue: u8) -> Option<usize> {
@@ -82,6 +82,8 @@ pub struct Alignment {
     pub places: Vec<Place>,
     pub units: Vec<Unit>,
     pub columns: Vec<Column>,
+    /// Residue frequencies per column of the unit (ALPHABET order)
+    pub profile: Vec<[f64; 20]>,
     pub score: f64,
 }
 
@@ -329,6 +331,7 @@ pub fn align(
         places,
         units,
         columns,
+        profile,
         score,
     };
     // Occupancy and insertions are per unit
@@ -848,6 +851,190 @@ pub fn cartoon(
     out
 }
 
+/// Expected substitution score between residues drawn from two distributions
+fn expected_score(f: &[f64; 20], g: &[f64; 20], matrix: &Matrix) -> f64 {
+    f.iter()
+        .enumerate()
+        .map(|(a, fa)| {
+            fa * g
+                .iter()
+                .enumerate()
+                .map(|(b, gb)| gb * matrix.score(a, b))
+                .sum::<f64>()
+        })
+        .sum()
+}
+
+/// Mean expected score between the columns of `a` and those of `b`, with
+/// columns matched in order after rotating `b` by `rotation` (and stretched
+/// when the lengths differ)
+fn profile_score(a: &[[f64; 20]], b: &[[f64; 20]], rotation: usize, matrix: &Matrix) -> f64 {
+    let (la, lb) = (a.len(), b.len());
+    (0..la)
+        .map(|i| {
+            let j = ((i as f64 * lb as f64 / la as f64).round() as usize + rotation) % lb;
+            expected_score(&a[i], &b[j], matrix)
+        })
+        .sum::<f64>()
+        / la as f64
+}
+
+/// Similarity of two repeat-unit profiles, about 1 for cassettes built from
+/// the same unit and 0 for unrelated ones: the mean expected substitution
+/// score between matched columns at the best rotation, less the score
+/// expected between background residues, scaled by each profile's score
+/// against itself
+pub fn profile_similarity(a: &[[f64; 20]], b: &[[f64; 20]], matrix: &Matrix) -> f64 {
+    if a.is_empty() || b.is_empty() {
+        return 0.0;
+    }
+    let bg = global_composition();
+    let mu = expected_score(&bg, &bg, matrix);
+    let own_a = profile_score(a, a, 0, matrix) - mu;
+    let own_b = profile_score(b, b, 0, matrix) - mu;
+    if own_a <= 0.0 || own_b <= 0.0 {
+        return 0.0;
+    }
+    let cross = (0..b.len())
+        .map(|r| profile_score(a, b, r, matrix))
+        .fold(f64::NEG_INFINITY, f64::max);
+    (cross - mu) / (own_a * own_b).sqrt()
+}
+
+/// A repeat unit made of 2 or 3 sub-units that alternate between
+/// subtypes, e.g. a period-14 unit of two variants of a period-7 unit
+#[derive(Debug, Clone)]
+pub struct SubUnits {
+    pub sub_period: usize,
+    /// The subtype test on the region realigned at the sub-period
+    pub alternation: SuperUnit,
+}
+
+/// Realign the region at half and a third of its period, and test whether
+/// the shorter units alternate between subtypes in step with the full unit
+pub fn sub_units(
+    residues: &[u8],
+    offset: usize,
+    period: usize,
+    matrix: &Matrix,
+    settings: &AlignSettings,
+) -> Option<SubUnits> {
+    (2..=3)
+        .filter(|&d| period % d == 0 && period / d >= 3)
+        .filter_map(|d| {
+            let q = period / d;
+            let a = align(residues, offset, q, matrix, settings)?;
+            let alternation = unit_subtypes(&a, residues, matrix)?;
+            // The sub-units must be variants of one another: neighbours
+            // more alike than the composition alone explains
+            let related = alternation.scores[0] - alternation.baseline
+                >= 0.25 * (alternation.scores[d - 1] - alternation.baseline);
+            (alternation.k == d && related).then_some(SubUnits {
+                sub_period: q,
+                alternation,
+            })
+        })
+        .min_by(|x, y| x.alternation.p.partial_cmp(&y.alternation.p).unwrap())
+}
+
+/// Units that differ in a repeating pattern: unit i is more like unit i+k
+/// than its neighbour, as in a cassette of alternating subtypes
+#[derive(Debug, Clone)]
+pub struct SuperUnit {
+    /// Units per super-unit
+    pub k: usize,
+    /// Mean substitution score between units 1, 2 and 3 apart
+    pub scores: Vec<f64>,
+    /// Gain of the score at k over neighbours, and its permutation p-value
+    pub gain: f64,
+    pub p: f64,
+    /// Score expected between residues drawn from the cassette's composition
+    pub baseline: f64,
+    /// Subtype of each unit: a, b, ...
+    pub pattern: String,
+}
+
+/// Test whether a cassette's units alternate between subtypes. Units are
+/// compared column by column (residues in shared aligned columns); the
+/// score between units k apart is compared with that between neighbours,
+/// and the gain is tested against shuffles of the unit order.
+pub fn unit_subtypes(alignment: &Alignment, residues: &[u8], matrix: &Matrix) -> Option<SuperUnit> {
+    let n = alignment.units.len();
+    let period = alignment.period;
+    if n < 6 {
+        return None;
+    }
+    let mut grid = vec![vec![None; period]; n];
+    for (pl, &r) in alignment.places.iter().zip(residues) {
+        if !pl.inserted {
+            grid[pl.unit][pl.column] = index(r);
+        }
+    }
+    let pair = |x: &[Option<usize>], y: &[Option<usize>]| -> Option<f64> {
+        let (mut s, mut m) = (0.0, 0);
+        for (a, b) in x.iter().zip(y) {
+            if let (Some(a), Some(b)) = (a, b) {
+                s += matrix.score(*a, *b);
+                m += 1;
+            }
+        }
+        (m > 0).then(|| s / m as f64)
+    };
+    let lag_scores = |order: &[usize]| -> Vec<f64> {
+        (1..=3)
+            .map(|k| {
+                let v: Vec<f64> = (0..n.saturating_sub(k))
+                    .filter_map(|i| pair(&grid[order[i]], &grid[order[i + k]]))
+                    .collect();
+                if v.len() < 2 {
+                    f64::NEG_INFINITY
+                } else {
+                    v.iter().sum::<f64>() / v.len() as f64
+                }
+            })
+            .collect()
+    };
+    let gain_of = |s: &[f64], k: usize| s[k - 1] - s[0];
+    let identity: Vec<usize> = (0..n).collect();
+    let scores = lag_scores(&identity);
+    // Need at least two full super-units, and the best lag beyond 1
+    let k = (2..=3)
+        .filter(|&k| n >= 2 * k + 2)
+        .max_by(|&a, &b| scores[a - 1].partial_cmp(&scores[b - 1]).unwrap())?;
+    let gain = gain_of(&scores, k);
+    if gain <= 0.0 {
+        return None;
+    }
+    // Permutation test of the unit order
+    let mut rng = Rng::new(0x5EED + n as u64);
+    let mut order = identity.clone();
+    let trials = 200;
+    let mut hits = 0;
+    for _ in 0..trials {
+        rng.shuffle(&mut order);
+        if gain_of(&lag_scores(&order), k) >= gain {
+            hits += 1;
+        }
+    }
+    let p = (hits + 1) as f64 / (trials + 1) as f64;
+    let pattern = (0..n).map(|i| (b'a' + (i % k) as u8) as char).collect();
+    let mut f = [0.0; 20];
+    for a in grid.iter().flatten().flatten() {
+        f[*a] += 1.0;
+    }
+    let total: f64 = f.iter().sum::<f64>().max(1.0);
+    f.iter_mut().for_each(|x| *x /= total);
+    let baseline = expected_score(&f, &f, matrix);
+    Some(SuperUnit {
+        k,
+        scores,
+        gain,
+        p,
+        baseline,
+        pattern,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -985,5 +1172,55 @@ mod tests {
         let found = coiled_coils(&seq, 28, 0.3, 21);
         assert_eq!(found.len(), 1, "{found:?}");
         assert!(found[0].start <= 85 && found[0].end >= 105, "{found:?}");
+    }
+
+    fn mutate(unit: &str, rng: &mut Rng, rate: usize) -> String {
+        unit.bytes()
+            .map(|c| {
+                if rng.below(100) < rate {
+                    ALPHABET[rng.below(20)] as char
+                } else {
+                    c as char
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn cassettes_of_the_same_unit_are_similar() {
+        let m = Matrix::edssmat62();
+        let s = AlignSettings::default();
+        let mut rng = Rng::new(3);
+        let build = |unit: &str, n: usize, rng: &mut Rng| -> String {
+            (0..n).map(|_| mutate(unit, rng, 10)).collect()
+        };
+        let a1 = build("YSPTSPS", 8, &mut rng);
+        // The same unit read from a different starting point
+        let a2 = build("TSPSYSP", 7, &mut rng);
+        let b = build("DPFGSAK", 8, &mut rng);
+        let al = |x: &str| align(x.as_bytes(), 1, 7, &m, &s).unwrap();
+        let (x, y, z) = (al(&a1), al(&a2), al(&b));
+        let same = profile_similarity(&x.profile, &y.profile, &m);
+        let different = profile_similarity(&x.profile, &z.profile, &m);
+        assert!(same > 0.6, "same unit {same}");
+        assert!(different < 0.3, "different units {different}");
+    }
+
+    #[test]
+    fn alternating_unit_subtypes_are_found() {
+        let m = Matrix::edssmat62();
+        let s = AlignSettings::default();
+        let mut rng = Rng::new(5);
+        let seq: String = (0..12)
+            .map(|i| mutate(if i % 2 == 0 { "YSPTSPS" } else { "YKPEKPE" }, &mut rng, 5))
+            .collect();
+        let a = align(seq.as_bytes(), 1, 7, &m, &s).unwrap();
+        let sub = unit_subtypes(&a, seq.as_bytes(), &m).expect("subtypes");
+        assert_eq!(sub.k, 2, "{sub:?}");
+        assert!(sub.p <= 0.01, "{sub:?}");
+        // Uniform units: no pattern
+        let seq: String = (0..12).map(|_| mutate("YSPTSPS", &mut rng, 10)).collect();
+        let a = align(seq.as_bytes(), 1, 7, &m, &s).unwrap();
+        assert!(unit_subtypes(&a, seq.as_bytes(), &m).map_or(true, |u| u.p > 0.01));
     }
 }

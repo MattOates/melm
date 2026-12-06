@@ -24,7 +24,7 @@
 //!    sites.
 
 use melm::assign::{Assigner, Filters, Regions};
-use melm::cassettes::{self, AlignSettings, MotifInCassette, MotifKind};
+use melm::cassettes::{self, AlignSettings, MotifInCassette, MotifKind, SubUnits, SuperUnit};
 use melm::clusters::{best_cluster, sites, Cluster, Site};
 use melm::library::{default_library_path, Library};
 use melm::repeats::{self, block_shuffle, periodogram, Matrix, Settings};
@@ -51,6 +51,13 @@ const DISORDERED: f64 = 0.5;
 const FOLDED_COMPLEXITY: f64 = 0.66;
 const HEPTAD_WINDOW: usize = 35;
 const MIN_COILED_COIL: usize = 21;
+/// Cassettes whose unit profiles are at least this similar (and whose
+/// periods are within 25%) are the same family
+const FAMILY_SIMILARITY: f64 = 0.5;
+/// Unit subtypes are reported at this permutation p-value
+const SUBTYPE_P: f64 = 0.01;
+/// Width of the architecture schematic in characters
+const SCHEMATIC_WIDTH: usize = 100;
 
 struct Options {
     library: std::path::PathBuf,
@@ -146,6 +153,10 @@ struct CassetteReport {
     motifs: Vec<(MotifInCassette, f64)>, // with expected sites in the cassette
     heptad_sites: Vec<(String, usize, char, String)>, // MOD class, position, heptad letter, site
     cartoon: String,
+    /// Family letter and occurrence, e.g. A2 for the second cassette of family A
+    label: String,
+    superunit: Option<SuperUnit>,
+    subunits: Option<SubUnits>,
 }
 
 struct CoiledCoilReport {
@@ -178,6 +189,10 @@ struct ProteinReport {
     coiled_coils: Vec<CoiledCoilReport>,
     clusters: Vec<ClusterReport>,
     coclusters: Vec<(String, String, usize, usize, f64, &'static str)>,
+    /// Per-residue disorder probability
+    disorder_track: Vec<f64>,
+    /// Profile similarity between aligned cassettes (indices into cassettes)
+    similarities: Vec<(usize, usize, f64)>,
 }
 
 fn main() {
@@ -201,22 +216,41 @@ fn main() {
     let global = stats::global_composition();
 
     // Periodicity and heptad thresholds from block shuffles of the input
-    let (mut null, mut heptad_null) = (Vec::new(), Vec::new());
-    let mut rng = Rng::new(20261206);
-    for r in &records {
-        for _ in 0..10 {
-            let s = block_shuffle(r.sequence.as_bytes(), BLOCK, &mut rng);
-            if o.threshold.is_none() {
-                null.extend(
-                    periodogram(&s, &matrix, &settings)
-                        .best(TOLERANCE, HARMONIC_RATIO, MIN_Z)
-                        .iter()
-                        .map(|b| b.1),
-                );
-            }
-            heptad_null.extend(cassettes::heptad_windows(&s, HEPTAD_WINDOW));
+    // Up to 10 shuffles per protein, fewer for large inputs (about 5 million
+    // shuffled residues in all), in parallel with a seed per protein
+    let total: usize = records.iter().map(|r| r.sequence.len()).sum();
+    let shuffles = (5_000_000 / total.max(1)).clamp(1, 10);
+    let next = AtomicUsize::new(0);
+    let nulls = Mutex::new((Vec::new(), Vec::new()));
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            scope.spawn(|| {
+                let (mut null, mut heptad_null) = (Vec::new(), Vec::new());
+                loop {
+                    let k = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(r) = records.get(k) else { break };
+                    let mut rng = Rng::new(20261206 ^ (k as u64).wrapping_mul(0x9E37_79B9));
+                    for _ in 0..shuffles {
+                        let s = block_shuffle(r.sequence.as_bytes(), BLOCK, &mut rng);
+                        if o.threshold.is_none() {
+                            null.extend(
+                                periodogram(&s, &matrix, &settings)
+                                    .best(TOLERANCE, HARMONIC_RATIO, MIN_Z)
+                                    .iter()
+                                    .map(|b| b.1),
+                            );
+                        }
+                        heptad_null.extend(cassettes::heptad_windows(&s, HEPTAD_WINDOW));
+                    }
+                }
+                let mut n = nulls.lock().unwrap();
+                n.0.extend(null);
+                n.1.extend(heptad_null);
+            });
         }
-    }
+    });
+    let (null, mut heptad_null) = nulls.into_inner().unwrap();
     let quantile = |v: &mut Vec<f64>, q: f64| {
         v.sort_by(|a, b| a.partial_cmp(b).unwrap());
         v.get(((v.len() as f64 - 1.0) * q) as usize)
@@ -329,6 +363,8 @@ fn analyse(
         coiled_coils: Vec::new(),
         clusters: Vec::new(),
         coclusters: Vec::new(),
+        disorder_track: Vec::new(),
+        similarities: Vec::new(),
     };
     if len == 0 {
         return report;
@@ -445,6 +481,9 @@ fn analyse(
             motifs: Vec::new(),
             heptad_sites: Vec::new(),
             cartoon: String::new(),
+            label: String::new(),
+            superunit: None,
+            subunits: None,
         };
         if kind == CassetteKind::Structured && !o.include_ordered {
             report.cassettes.push(c);
@@ -498,6 +537,14 @@ fn analyse(
             let shown: Vec<MotifInCassette> = motifs.iter().map(|m| m.0.clone()).collect();
             c.cartoon = cassettes::cartoon(&alignment, seq, &shown, 40);
             c.motifs = motifs;
+            c.superunit = cassettes::unit_subtypes(&alignment, residues, matrix);
+            c.subunits = cassettes::sub_units(
+                residues,
+                region.start,
+                region.period,
+                matrix,
+                &AlignSettings::default(),
+            );
             c.alignment = Some(alignment);
         }
         report.cassettes.push(c);
@@ -678,8 +725,303 @@ fn analyse(
             ));
         }
     }
+    assign_families(&mut report, matrix);
+    report.disorder_track = dis;
     let _ = library;
     report
+}
+
+/// Group a protein's aligned cassettes into families by unit profile
+/// similarity and label them A1, B1, A2, ... in sequence order
+fn assign_families(report: &mut ProteinReport, matrix: &Matrix) {
+    let aligned: Vec<usize> = (0..report.cassettes.len())
+        .filter(|&i| report.cassettes[i].alignment.is_some())
+        .collect();
+    let mut family: Vec<usize> = (0..report.cassettes.len()).collect();
+    fn root(f: &mut [usize], mut i: usize) -> usize {
+        while f[i] != i {
+            f[i] = f[f[i]];
+            i = f[i];
+        }
+        i
+    }
+    for (x, &i) in aligned.iter().enumerate() {
+        for &j in &aligned[x + 1..] {
+            let (a, b) = (&report.cassettes[i], &report.cassettes[j]);
+            let ratio = a.period.max(b.period) as f64 / a.period.min(b.period).max(1) as f64;
+            if ratio > 1.25 {
+                continue;
+            }
+            let sim = cassettes::profile_similarity(
+                &a.alignment.as_ref().unwrap().profile,
+                &b.alignment.as_ref().unwrap().profile,
+                matrix,
+            );
+            report.similarities.push((i, j, sim));
+            if sim >= FAMILY_SIMILARITY {
+                let (ri, rj) = (root(&mut family, i), root(&mut family, j));
+                family[ri.max(rj)] = ri.min(rj);
+            }
+        }
+    }
+    let mut letters: HashMap<usize, (char, usize)> = HashMap::new();
+    for &i in &aligned {
+        let r = root(&mut family, i);
+        let next = (b'A' + letters.len().min(25) as u8) as char;
+        let e = letters.entry(r).or_insert((next, 0));
+        e.1 += 1;
+        report.cassettes[i].label = format!("{}{}", e.0, e.1);
+    }
+}
+
+fn family_of(label: &str) -> char {
+    label.chars().next().unwrap_or('?')
+}
+
+/// End-to-end schematic of a protein: disorder, cassettes by family, coiled
+/// coils and the strongest motif clusters on one scale, then the order of
+/// cassettes and linkers as a line
+fn architecture(r: &ProteinReport) -> String {
+    let mut out = String::new();
+    let len = r.length;
+    let width = SCHEMATIC_WIDTH.min(len).max(1);
+    let scale = len as f64 / width as f64;
+    // Residues covered by schematic column c
+    let cell = |c: usize| {
+        let from = (c as f64 * scale).floor() as usize + 1;
+        let to = (((c + 1) as f64 * scale).floor() as usize).clamp(from, len);
+        (from, to)
+    };
+    let track = |mark: &dyn Fn(usize, usize) -> Option<char>| -> String {
+        (0..width)
+            .map(|c| {
+                let (from, to) = cell(c);
+                mark(from, to).unwrap_or('.')
+            })
+            .collect()
+    };
+    let _ = writeln!(out, "\nArchitecture (1 column = {scale:.1} aa):");
+    // Ruler: a tick every 10 columns, labelled with its residue
+    let mut ruler = vec![b' '; width + 8];
+    for c in (0..width).step_by(10) {
+        let label = cell(c).0.to_string();
+        ruler[c] = b'|';
+        for (k, ch) in label.bytes().enumerate() {
+            if c + 1 + k < ruler.len() {
+                ruler[c + 1 + k] = ch;
+            }
+        }
+    }
+    let _ = writeln!(
+        out,
+        "  {:<10}{}",
+        "residue",
+        String::from_utf8_lossy(&ruler).trim_end()
+    );
+    let _ = writeln!(
+        out,
+        "  {:<10}{}",
+        "disorder",
+        track(&|from, to| {
+            let d = r.disorder_track[from - 1..to].iter().sum::<f64>() / (to - from + 1) as f64;
+            Some(if d >= DISORDERED { '~' } else { '=' })
+        })
+    );
+    let _ = writeln!(
+        out,
+        "  {:<10}{}",
+        "cassettes",
+        track(&|from, to| {
+            r.cassettes
+                .iter()
+                .find(|c| c.start <= to && from <= c.end)
+                .map(|c| {
+                    if c.label.is_empty() {
+                        '#'
+                    } else {
+                        family_of(&c.label)
+                    }
+                })
+        })
+    );
+    if !r.coiled_coils.is_empty() {
+        let _ = writeln!(
+            out,
+            "  {:<10}{}",
+            "coils",
+            track(&|from, to| {
+                r.coiled_coils
+                    .iter()
+                    .any(|cc| cc.start <= to && from <= cc.end)
+                    .then_some('h')
+            })
+        );
+    }
+    // Strongest cluster per class, the top few
+    let mut seen = std::collections::HashSet::new();
+    for cl in r
+        .clusters
+        .iter()
+        .filter(|cl| seen.insert(cl.class.clone()))
+        .take(6)
+    {
+        let name: String = cl.class.chars().take(9).collect();
+        let _ = writeln!(
+            out,
+            "  {:<10}{}",
+            name,
+            track(&|from, to| {
+                if cl.sites.iter().any(|s| s.start <= to && from <= s.end) {
+                    Some('*')
+                } else if cl.cluster.start <= to && from <= cl.cluster.end {
+                    Some('-')
+                } else {
+                    None
+                }
+            })
+        );
+    }
+    let legend = "  disorder ~ disordered, = ordered; cassettes by family letter, # structured repeat (not analysed); coils h; clusters * site, - cluster span";
+    let _ = writeln!(out, "{legend}");
+
+    // Linear order: N-term, cassettes and linkers, C-term
+    let mut line = String::from("N");
+    let mut at = 1;
+    for c in &r.cassettes {
+        if c.start > at {
+            let _ = write!(line, " -{}- ", c.start - at);
+        } else {
+            line.push(' ');
+        }
+        let units = c.alignment.as_ref().map_or_else(
+            || format!("~{}", (c.end - c.start + 1) / c.period.max(1)),
+            |a| a.units.len().to_string(),
+        );
+        let name = if c.label.is_empty() { "#" } else { &c.label };
+        let sub = c
+            .superunit
+            .as_ref()
+            .filter(|s| s.p <= SUBTYPE_P)
+            .map_or(String::new(), |s| format!(" in {}s", &"abc"[..s.k]))
+            + &c.subunits
+                .as_ref()
+                .filter(|s| s.alternation.p <= SUBTYPE_P)
+                .map_or(String::new(), |s| {
+                    format!(
+                        " = {}x{} {}",
+                        s.alternation.k,
+                        s.sub_period,
+                        &"abc"[..s.alternation.k]
+                    )
+                });
+        let _ = write!(
+            line,
+            "[{name} {}-{} p{}x{units}{sub}]",
+            c.start, c.end, c.period
+        );
+        at = c.end + 1;
+    }
+    if len >= at {
+        let _ = write!(line, " -{}- ", len - at + 1);
+    } else {
+        line.push(' ');
+    }
+    line.push('C');
+    let _ = writeln!(out, "  {line}");
+
+    // Families: members, similarity, and how they're arranged
+    let labelled: Vec<&CassetteReport> =
+        r.cassettes.iter().filter(|c| !c.label.is_empty()).collect();
+    let mut order: Vec<char> = Vec::new();
+    for c in &labelled {
+        let f = family_of(&c.label);
+        if !order.contains(&f) {
+            order.push(f);
+        }
+    }
+    for f in &order {
+        let members: Vec<usize> = (0..r.cassettes.len())
+            .filter(|&i| !r.cassettes[i].label.is_empty() && family_of(&r.cassettes[i].label) == *f)
+            .collect();
+        let sims: Vec<f64> = r
+            .similarities
+            .iter()
+            .filter(|s| members.contains(&s.0) && members.contains(&s.1))
+            .map(|s| s.2)
+            .collect();
+        let periods: Vec<String> = members
+            .iter()
+            .map(|&i| r.cassettes[i].period.to_string())
+            .collect();
+        let ids: Vec<String> = members
+            .iter()
+            .map(|&i| {
+                let c = &r.cassettes[i];
+                format!("{} ({}-{})", c.label, c.start, c.end)
+            })
+            .collect();
+        let _ = writeln!(
+            out,
+            "  Family {f}: {}; period {}{}",
+            ids.join(", "),
+            periods.join("/"),
+            if sims.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "; unit similarity {:.2}-{:.2}",
+                    sims.iter().cloned().fold(f64::INFINITY, f64::min),
+                    sims.iter().cloned().fold(f64::NEG_INFINITY, f64::max)
+                )
+            }
+        );
+    }
+    let sequence: Vec<char> = labelled.iter().map(|c| family_of(&c.label)).collect();
+    if sequence.len() >= 2 {
+        let text: String = sequence
+            .iter()
+            .map(|c| c.to_string())
+            .collect::<Vec<_>>()
+            .join(" ");
+        // Interleaved: a family recurs after another family's cassette
+        let interleaved = (0..sequence.len()).any(|i| {
+            (i + 1..sequence.len()).any(|j| {
+                sequence[j] == sequence[i] && sequence[i + 1..j].iter().any(|&x| x != sequence[i])
+            })
+        });
+        let kind = if order.len() == 1 {
+            "one family, repeated in separate blocks"
+        } else if interleaved {
+            "interleaved families"
+        } else {
+            "distinct families in sequence"
+        };
+        let _ = writeln!(out, "  Order: {text} ({kind})");
+    }
+    for c in &labelled {
+        if let Some(s) = c.subunits.as_ref().filter(|s| s.alternation.p <= SUBTYPE_P) {
+            let _ = writeln!(
+                out,
+                "  {}'s unit of {} is {} alternating sub-units of {} (subtypes {})",
+                c.label,
+                c.period,
+                s.alternation.k,
+                s.sub_period,
+                &"abc"[..s.alternation.k]
+            );
+        }
+        if let Some(s) = c.superunit.as_ref().filter(|s| s.p <= SUBTYPE_P) {
+            let _ = writeln!(
+                out,
+                "  {} units alternate in a super-unit of {} ({}), so the true repeat may be {} residues",
+                c.label,
+                s.k,
+                &s.pattern[..s.pattern.len().min(12)],
+                s.k * c.period
+            );
+        }
+    }
+    out
 }
 
 fn render(r: &ProteinReport) -> String {
@@ -718,13 +1060,36 @@ fn render(r: &ProteinReport) -> String {
             c.complexity
         );
     }
+    if !r.cassettes.is_empty() || !r.coiled_coils.is_empty() {
+        out += &architecture(r);
+    }
     for c in &active {
         let a = c.alignment.as_ref().unwrap();
         let _ = writeln!(
             out,
-            "\n--- Cassette {} {}-{}: {}, period {} (z {:.1}), {} units, {:.0}% predicted disordered, complexity {:.2}, heptad score {:.2}",
-            c.id, c.start, c.end, c.kind.label(), c.period, c.max_z, a.units.len(), c.disorder * 100.0, c.complexity, c.heptad
+            "\n--- Cassette {} [{}] {}-{}: {}, period {} (z {:.1}), {} units, {:.0}% predicted disordered, complexity {:.2}, heptad score {:.2}",
+            c.id, c.label, c.start, c.end, c.kind.label(), c.period, c.max_z, a.units.len(), c.disorder * 100.0, c.complexity, c.heptad
         );
+        if let Some(su) = c.subunits.as_ref().filter(|s| s.alternation.p <= SUBTYPE_P) {
+            let a = &su.alternation;
+            let _ = writeln!(
+                out,
+                "Composite unit: {} sub-units of period {} alternating {}... (score between sub-units 1/{} apart {:.2}/{:.2}, composition {:.2}, p {:.3})",
+                a.k, su.sub_period, &a.pattern[..a.pattern.len().min(12)], a.k, a.scores[0], a.scores[a.k - 1], a.baseline, a.p
+            );
+        }
+        if let Some(su) = &c.superunit {
+            let _ = writeln!(
+                out,
+                "Unit subtypes: score between units 1/2/3 apart {:.2}/{:.2}/{:.2}; lag {} gains {:.2} (p {:.3}){}",
+                su.scores[0], su.scores[1], su.scores[2], su.k, su.gain, su.p,
+                if su.p <= SUBTYPE_P {
+                    format!(": units alternate {}...", &su.pattern[..su.pattern.len().min(12)])
+                } else {
+                    ": no alternation".to_string()
+                }
+            );
+        }
         let periodic: Vec<&str> = c
             .motifs
             .iter()
@@ -955,6 +1320,61 @@ fn write_tsv<'a>(
     Ok(())
 }
 
+/// The whole-protein schematic as JSON, for plotting
+fn architecture_json(r: &ProteinReport) -> serde_json::Value {
+    let cassettes: Vec<serde_json::Value> = r
+        .cassettes
+        .iter()
+        .map(|c| {
+            let composite = c
+                .subunits
+                .as_ref()
+                .filter(|s| s.alternation.p <= SUBTYPE_P)
+                .map(|s| serde_json::json!({"sub_period": s.sub_period, "parts": s.alternation.k, "p": s.alternation.p}));
+            let alternation = c
+                .superunit
+                .as_ref()
+                .filter(|s| s.p <= SUBTYPE_P)
+                .map(|s| serde_json::json!({"k": s.k, "p": s.p, "pattern": s.pattern}));
+            serde_json::json!({
+                "id": c.id, "label": c.label, "family": if c.label.is_empty() { None } else { Some(family_of(&c.label).to_string()) },
+                "start": c.start, "end": c.end, "period": c.period, "z": c.max_z, "kind": c.kind.label(),
+                "units": c.alignment.as_ref().map(|a| a.units.iter().map(|u| [u.start, u.end]).collect::<Vec<_>>()),
+                "periodic_motifs": c.motifs.iter().filter(|m| m.0.kind == MotifKind::Periodic).map(|m| m.0.class.clone()).collect::<Vec<_>>(),
+                "composite": composite, "alternation": alternation,
+            })
+        })
+        .collect();
+    let similarities: Vec<serde_json::Value> = r
+        .similarities
+        .iter()
+        .map(|&(i, j, s)| serde_json::json!({"a": r.cassettes[i].id, "b": r.cassettes[j].id, "similarity": s}))
+        .collect();
+    let coils: Vec<serde_json::Value> = r
+        .coiled_coils
+        .iter()
+        .map(|cc| serde_json::json!({"start": cc.start, "end": cc.end, "score": cc.score}))
+        .collect();
+    let mut seen = std::collections::HashSet::new();
+    let clusters: Vec<serde_json::Value> = r
+        .clusters
+        .iter()
+        .filter(|cl| seen.insert(cl.class.clone()))
+        .take(8)
+        .map(|cl| {
+            serde_json::json!({
+                "class": cl.class, "start": cl.cluster.start, "end": cl.cluster.end, "score": cl.cluster.score,
+                "sites": cl.sites.iter().map(|s| [s.start, s.end]).collect::<Vec<_>>(),
+                "relation": cl.relation, "cassette": cl.cassette,
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "protein": r.accession, "name": r.name, "length": r.length, "disorder": r.disorder_track,
+        "cassettes": cassettes, "similarities": similarities, "coiled_coils": coils, "clusters": clusters,
+    })
+}
+
 /// Per cassette JSON (aligned units and motif placements), for plotting
 fn write_json<'a>(
     dir: &str,
@@ -968,6 +1388,12 @@ fn write_json<'a>(
             .find(|x| x.id.contains(&r.accession))
             .unwrap();
         let seq = record.sequence.as_bytes();
+        if !r.cassettes.is_empty() || !r.coiled_coils.is_empty() {
+            std::fs::write(
+                format!("{dir}/{}_architecture.json", r.name),
+                serde_json::to_string_pretty(&architecture_json(r)).unwrap(),
+            )?;
+        }
         for c in r.cassettes.iter().filter(|c| c.alignment.is_some()) {
             let a = c.alignment.as_ref().unwrap();
             let units: Vec<serde_json::Value> = a

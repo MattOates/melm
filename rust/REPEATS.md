@@ -31,9 +31,15 @@ step: where are the repeats, and what is their period?
 - **Calibration.** The threshold is the 99.9th percentile of the best z per
   position over 20 block shuffles (blocks of 40, keeping local composition)
   of every input protein.
-- **Regions.** Runs above threshold, given their most common period, then
-  trimmed to where that period itself is significant (long-lag windows
-  otherwise "see" a repeat from outside it), spanning at least 1.5 periods.
+- **Regions.** Runs above threshold are split into cassettes by local
+  period: each position's period is smoothed by a vote of its neighbours
+  (±10 residues), runs of the same period (within 15%) become segments, and
+  adjacent segments whose periods are harmonics (p and 2p or 3p) are
+  rejoined, since one cassette's period estimate can flip to a harmonic.
+  Each segment is then trimmed to where its period itself is significant
+  (long-lag windows otherwise "see" a repeat from outside it), spanning at
+  least 1.5 periods. Without the split, adjacent or interleaved cassettes of
+  different periods merged into one region with the majority period.
 
 ## First results
 
@@ -210,6 +216,77 @@ Examples from the test proteins:
   containing a short cassette with two DPF per 11 residue unit.
 - **Pan1 TQPVQP cassette**: a near-perfect repeat with no ELM motif, a
   candidate for an unannotated one.
+
+## Several cassettes in one protein: the architecture view
+
+Proteins often carry more than one cassette, of one unit or several,
+interleaved along the sequence. Three additions describe this:
+
+- **Families** (`cassettes::profile_similarity`). Each aligned cassette
+  keeps its unit profile (residue frequencies per column). Two cassettes
+  with periods within 25% are compared column by column at the best
+  rotation of one unit against the other: the mean expected EDSSMat62 score
+  between matched columns, less the score expected between background
+  residues, scaled by each profile's score against itself (about 1 for the
+  same unit, 0 for unrelated ones). At 0.5 or more they are one family.
+  Families get letters in order of appearance and cassettes are labelled
+  A1, B1, A2, ...
+- **Unit subtypes** (`cassettes::unit_subtypes`). Within a cassette, units
+  are compared residue by residue over shared aligned columns at 1, 2 and 3
+  units apart. If units 2 or 3 apart are more alike than neighbours beyond
+  200 shuffles of the unit order (p ≤ 0.01), units alternate between
+  subtypes (abab, abcabc).
+- **Composite units** (`cassettes::sub_units`). The periodogram usually
+  finds the longest repeating unit, so alternating subtypes of a 7 residue
+  unit are reported as one period of 14. Each cassette is realigned at half
+  and a third of its period and the subtype test rerun. It counts as a
+  composite only if the sub-units alternate *and* neighbours are alike
+  beyond what the composition explains (score between neighbouring
+  sub-units at least a quarter of the way from the composition baseline to
+  the score between same-subtype sub-units). Otherwise any unit cut in half
+  would "alternate".
+
+The report starts each protein with an end-to-end schematic, one column per
+`length/100` residues:
+
+    Architecture (1 column = 4.6 aa):
+      residue   |1        |47       |93       |139      |186      |232      |278      |325 ...
+      disorder  ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~ ...
+      cassettes .................AAAAAAAAAAAA....BBBBBBBBBBBBBBBB....AAAAAAAAA......BBBBBBBBBB ...
+      LIG_AP2al ..................................*-**-*----*-*------------------------*-*-**-* ...
+      LIG_Arc_N ..................***-*****............................................... ...
+      N -79- [A1 80-132 p7x8] -21- [B1 154-223 p11x7] -25- [A2 249-287 p7x7] -29- [B2 317-377 p11x6] -86- C
+      Family A: A1 (80-132), A2 (249-287); period 7/7; unit similarity 0.93-0.93
+      Family B: B1 (154-223), B2 (317-377); period 11/11; unit similarity 0.95-0.95
+      Order: A B A B (interleaved families)
+
+The tracks are disorder (`~` disordered, `=` ordered), cassettes by family
+letter (`#` a structured repeat, not analysed), coiled coils (`h`), and the
+strongest cluster of up to six ELM classes (`*` site, `-` cluster span).
+Next comes a linear summary of cassettes and linker lengths, with composite
+units marked (`p14x7 = 2x7 ab`). The family listing gives members and
+similarities, and the order line classifies the arrangement: one family in
+separate blocks, distinct families in sequence, or interleaved families (a
+family recurs after another's cassette). With `--json DIR`, each protein
+also gets `NAME_architecture.json` (disorder per residue, cassettes with
+units, families, composites, coiled coils, top clusters and their sites),
+and `dev/plot-cassette.py` draws it as a figure.
+
+Synthetic tests (`melm-cassettes --threshold 4.8`, 10% substitutions, random
+disordered-like filler):
+
+| protein | built as | found |
+|---|---|---|
+| SYN1 | A(7) B(11) A B with linkers | A1 B1 A2 B2, interleaved |
+| SYN2 | A B C(9) adjacent, no linkers | A1 B1 C1, distinct in sequence |
+| SYN3 | (A B) x 8, alternating units | one cassette of period 18 |
+| SYN4 | A B A adjacent, far A | A1 B1 A2 A3, interleaved |
+| SYN5 | (YSPTSPS YKPEKPE) x 6 | period 14, composite 2x7 ab |
+
+SYN3 shows a limit: when the alternating units are unrelated (A is not a
+variant of B), the pair is just a longer unit, and nothing marks that its
+halves are themselves the units of other cassettes. Comparing parts of a
+unit with the protein's other families would catch that.
 
 ## Next steps
 
