@@ -67,6 +67,8 @@ struct Options {
     tsv: Option<String>,
     json: Option<String>,
     include_ordered: bool,
+    /// Report repeats that carry no ELM motif too
+    all_repeats: bool,
     input: String,
 }
 
@@ -80,6 +82,7 @@ fn parse_args() -> Options {
         tsv: None,
         json: None,
         include_ordered: false,
+        all_repeats: false,
         input: String::new(),
     };
     let mut i = 1;
@@ -111,6 +114,7 @@ fn parse_args() -> Options {
                 i += 1;
             }
             "--include-ordered" => o.include_ordered = true,
+            "--all-repeats" => o.all_repeats = true,
             other => o.input = other.to_string(),
         }
         i += 1;
@@ -155,6 +159,8 @@ struct CassetteReport {
     cartoon: String,
     /// Family letter and occurrence, e.g. A2 for the second cassette of family A
     label: String,
+    /// Carries ELM motifs (in phase with the unit, or beyond chance)
+    elm_bearing: bool,
     /// The unit is made of sub-units in a regular pattern of subtypes
     composite: Option<Composite>,
     /// Unit subtypes (significant or not), in an irregular order if `composite` is None
@@ -221,6 +227,8 @@ struct ProteinReport {
     /// Homopolymer and short degenerate repeats: periodic sequence with no
     /// unit for motifs to repeat in, kept out of the cassette analysis
     tracts: Vec<Tract>,
+    /// Repeats carrying no ELM motif, not reported (start, end, period)
+    without_elm: Vec<(usize, usize, usize)>,
 }
 
 struct Tract {
@@ -475,6 +483,7 @@ fn analyse(
         similarities: Vec::new(),
         subtype_matches: Vec::new(),
         tracts: Vec::new(),
+        without_elm: Vec::new(),
     };
     if len == 0 {
         return report;
@@ -593,6 +602,7 @@ fn analyse(
             heptad_sites: Vec::new(),
             cartoon: String::new(),
             label: String::new(),
+            elm_bearing: false,
             composite: None,
             types: None,
         };
@@ -659,6 +669,9 @@ fn analyse(
             c.composite = composite;
             c.types = types;
             let mut motifs = Vec::new();
+            // A cassette is of interest only if it carries ELM motifs: a
+            // class in phase with the unit, or more sites than chance gives
+            let mut elm_bearing = false;
             for (class, spans) in &site_spans {
                 let Some(m) = cassettes::motif_in_cassette(class, spans, &alignment) else {
                     continue;
@@ -676,6 +689,11 @@ fn analyse(
                     MotifKind::UnitSpecific => expected < 0.2 || surprising,
                     MotifKind::Scattered => surprising,
                 };
+                elm_bearing |= surprising
+                    || matches!(
+                        m.kind,
+                        MotifKind::Periodic | MotifKind::Degenerate | MotifKind::Variant
+                    );
                 if keep {
                     motifs.push((m, expected));
                 }
@@ -697,6 +715,11 @@ fn analyse(
             c.cartoon = cassettes::cartoon(&alignment, seq, &shown, 40);
             c.motifs = motifs;
             c.alignment = Some(alignment);
+            c.elm_bearing = elm_bearing;
+        }
+        if !c.elm_bearing && !o.all_repeats {
+            report.without_elm.push((c.start, c.end, c.period));
+            continue;
         }
         report.cassettes.push(c);
     }
@@ -1287,7 +1310,7 @@ fn render(r: &ProteinReport) -> String {
         .filter(|c| c.alignment.is_none())
         .collect();
     if r.cassettes.is_empty() {
-        let _ = writeln!(out, "No repeat regions.");
+        let _ = writeln!(out, "No ELM-bearing repeat cassettes.");
     }
     for c in &skipped {
         let _ = writeln!(
@@ -1300,6 +1323,18 @@ fn render(r: &ProteinReport) -> String {
             c.kind.label(),
             c.disorder * 100.0,
             c.complexity
+        );
+    }
+    if !r.without_elm.is_empty() {
+        let list: Vec<String> = r
+            .without_elm
+            .iter()
+            .map(|w| format!("{}-{} p{}", w.0, w.1, w.2))
+            .collect();
+        let _ = writeln!(
+            out,
+            "Repeats without ELM motifs (not reported; --all-repeats to show): {}",
+            list.join(", ")
         );
     }
     if !r.tracts.is_empty() {
@@ -1365,7 +1400,7 @@ fn render(r: &ProteinReport) -> String {
             .map(|m| m.0.class.as_str())
             .collect();
         let category = if periodic.is_empty() {
-            "repeat without motif enrichment"
+            "ELM sites beyond chance, not in phase with the unit"
         } else {
             "motifs in the repeat unit"
         };

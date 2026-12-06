@@ -147,7 +147,7 @@ units are cut; and co-clustering split by shared versus distinct sites.
 ## Cassette and landing strip report (`melm-cassettes`)
 
     ./target/release/melm-cassettes PROTEINS.fasta [--library LIB.json] [--disorder SCORES.tsv] \
-        [--tsv DIR] [--json DIR] [--include-ordered]
+        [--tsv DIR] [--json DIR] [--include-ordered] [--all-repeats]
     python3 dev/plot-cassette.py DIR/*.json --out PNG_DIR     # cartoons (needs matplotlib)
 
 Joins both analyses, per protein and per cassette:
@@ -231,6 +231,29 @@ alignment, families or subtypes. On the ELM proteins this removed 272 of
 630 regions, mostly GP-rich, polyQ, polyP and polyA tracts, and left 358
 cassettes. Of those, 82 have a motif periodic in the unit, and 62 of the 82
 also carry exceptions (degenerate, unit-variant or one-off motifs).
+
+## Minimal criterion: the cassette carries ELM motifs
+
+Repeats are only of interest as carriers of motifs, so a cassette is
+reported only if at least one ELM class in it is either in phase with the
+unit (periodic, degenerate or unit variant) or has more sites than its
+expected matches explain (Poisson tail p < 0.05). Other repeats are listed
+in one line per protein and left out of families, subtypes and the
+schematic; `--all-repeats` keeps them. On the ELM proteins, 311 of the 358
+non-tract cassettes pass, in 237 proteins:
+
+- **82 cassettes (66 proteins)** have a class in phase with the unit
+  ("motifs in the repeat unit");
+- **229** have ELM sites beyond chance that don't follow the unit (one-offs
+  or scattered sites).
+
+Among the cassettes that pass, 4 proteins have interleaved families (titin,
+SRRM2, a *P. falciparum* protein Q8I492, NrCAM) and 11 cassettes have
+interleaved unit subtypes. Nsp1's N-terminal NxFG cassette (66-96) and
+Pan1's TQPVQP cassette now drop out. Nsp1's FxFG domain stays: CLV_PCSK_SKI1
+and LIG_Arc_Nlobe are periodic in it, but both are coincidental matches to
+`KPAF`. Its real ligand, karyopherins binding FG repeats, isn't an ELM
+class.
 
 ## Several cassettes in one protein: the architecture view
 
