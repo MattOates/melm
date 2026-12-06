@@ -1,15 +1,36 @@
-# Repeat detection (prototype)
+# ostinato
 
-Finding repeat structure in disordered regions, as a first step towards
-classifying ELM matches as periodic (repeated in every unit, a "landing
-strip"), degenerate (missing from some units) or unit-specific (one-off,
-often more complex functional motifs). This prototype covers the first
-step: where are the repeats, and what is their period?
+*An ostinato is a motif or phrase repeated persistently through a piece of
+music, with variation around it.*
 
-    cargo build --release
-    ./target/release/melm-repeats PROTEINS.fasta [--matrix edssmat62|identity] [--out-dir DIR]
+`ostinato` finds the ELM motifs that recur through a protein, the units
+that carry them, and the exceptions. It works from sequence alone. Per
+protein it reports:
 
-## Method (`src/repeats.rs`)
+- **repeat cassettes**: the sequence repeats, units aligned with gaps,
+  carrying an ELM class in phase with the unit;
+- **plain repeats** and **structured repeats**;
+- **motif-anchored arrays**: an ELM class held at many sites where the
+  sequence does not repeat;
+- **low-complexity tracts** and **coiled coils**;
+- an **end-to-end architecture** of the protein.
+
+It is a separate binary from `melm`, whose command line stays the same as
+the Perl version.
+
+    cd rust && cargo build --release
+    ./target/release/ostinato PROTEINS.fasta [--library LIB.json] [--disorder SCORES.tsv] \
+        [--threshold Z] [--tsv DIR] [--json DIR] [--include-ordered] [--all-repeats]
+    ./target/release/ostinato bench stats LIBRARY.json INSTANCE_PROTEINS.fasta   # BENCHMARK.md
+    ./target/release/ostinato bench clusters PROTEINS.fasta [--library LIB.json]
+    python3 dev/plot-cassette.py DIR/*.json --out PNG_DIR   # figures from --json (matplotlib)
+
+This document records how the method was built up, step by step, with what
+each step found on test proteins and on the 2,728 proteins ELM annotates.
+Later sections revise earlier ones: the periodogram below is now only the
+seed for gapped repeat detection.
+
+## The periodogram (`src/repeats.rs`): seeds for repeat detection
 
 - **Substitution-aware autocorrelation.** For each lag `d` and position, sum
   the substitution scores S(x_j, x_{j+d}) of residue pairs in a window
@@ -77,7 +98,7 @@ copies have drifted.
    spacers that don't resemble each other, so self-similarity barely sees
    them. They're repeats of the *motif*, not of the sequence.
 
-## Motif-level clustering (`src/clusters.rs`, `melm-clusters`)
+## Motif-level clustering (`src/clusters.rs`, `ostinato bench clusters`)
 
 Landing strips are repeats of a *motif*, not of the sequence, so this looks
 at where matches of one ELM class fall. Overlapping matches are merged into
@@ -87,7 +108,7 @@ count over the span (exact per-position probabilities under the protein's
 composition, from `stats.rs`), keeping the best run; that best score is
 calibrated against 49 whole-protein and 49 block shuffles.
 
-    ./target/release/melm-clusters PROTEINS.fasta [--library LIB.json] [--benchmark]
+    ./target/release/ostinato bench clusters PROTEINS.fasta [--library LIB.json]
 
 On the test proteins it recovers the landing strips periodicity missed:
 all 15 Eps15 and 21 Eps15R AP2-binding DPF sites, the 9 NRIP1 LxxLL boxes,
@@ -144,9 +165,9 @@ Rayleigh test: concentrated phases mean the motif sits at a fixed place in
 the unit); spacing as a multiple of the period; occupancy per unit once
 units are cut; and co-clustering split by shared versus distinct sites.
 
-## Cassette and landing strip report (`melm-cassettes`)
+## Cassette and landing strip report (`ostinato`)
 
-    ./target/release/melm-cassettes PROTEINS.fasta [--library LIB.json] [--disorder SCORES.tsv] \
+    ./target/release/ostinato PROTEINS.fasta [--library LIB.json] [--disorder SCORES.tsv] \
         [--tsv DIR] [--json DIR] [--include-ordered] [--all-repeats]
     python3 dev/plot-cassette.py DIR/*.json --out PNG_DIR     # cartoons (needs matplotlib)
 
@@ -504,7 +525,7 @@ units, groups, composites, coiled coils, top clusters and their sites),
 and `dev/plot-cassette.py` draws it as a figure (`--region START-END` to
 zoom), with subtype b and c units in lighter shades.
 
-Synthetic tests (`melm-cassettes --threshold 4.8`, 10% substitutions, random
+Synthetic tests (`ostinato --threshold 4.8`, 10% substitutions, random
 disordered-like filler):
 
 | protein | built as | found |

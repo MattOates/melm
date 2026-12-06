@@ -10,6 +10,18 @@ It builds to a single native binary with no runtime dependencies and is
 much faster. Assigning 2,728 proteins (2.1 million residues) takes 34
 seconds in Perl, 3.6 seconds in Rust on one thread and 1.0 second on four.
 
+## ostinato
+
+The same build also makes `ostinato`, a separate tool for repeated motifs:
+repeat cassettes carrying ELM motifs in phase with their units, motif-
+anchored arrays, low-complexity tracts, coiled coils and an end-to-end
+architecture per protein. See [OSTINATO.md](OSTINATO.md), and
+[BENCHMARK.md](BENCHMARK.md) for the benchmark of motif match statistics
+(`ostinato bench stats`).
+
+    ./target/release/ostinato PROTEINS.fasta --json out/
+    python3 dev/plot-cassette.py out/*.json --out figures/
+
 ## Threads
 
 Sequences are shared out between worker threads, one per CPU by default;

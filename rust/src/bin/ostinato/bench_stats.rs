@@ -1,6 +1,6 @@
 //! Benchmark of ELM match scores against ELM's annotated instances.
 //!
-//!   melm-benchmark LIBRARY.json INSTANCE_PROTEINS.fasta [--window N]
+//!   ostinato bench stats LIBRARY.json INSTANCE_PROTEINS.fasta [--window N]
 //!                  [--shuffles N] [--out matches.tsv]
 //!
 //! Every match of every ELM class in the proteins ELM annotates instances
@@ -72,8 +72,7 @@ fn score(name: &str, value: f64) -> f64 {
     }
 }
 
-fn main() {
-    let args: Vec<String> = std::env::args().collect();
+pub fn run(args: Vec<String>) {
     let mut positional = Vec::new();
     let (mut window, mut shuffles, mut out) = (30usize, 99u32, None);
     let mut i = 1;
@@ -96,7 +95,7 @@ fn main() {
         i += 1;
     }
     let [library_path, proteins_path] = &positional[..] else {
-        eprintln!("usage: melm-benchmark LIBRARY.json PROTEINS.fasta [--window N] [--shuffles N] [--out FILE]");
+        eprintln!("usage: ostinato bench stats LIBRARY.json PROTEINS.fasta [--window N] [--shuffles N] [--out FILE]");
         std::process::exit(2);
     };
 

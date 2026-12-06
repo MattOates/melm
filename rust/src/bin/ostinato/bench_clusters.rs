@@ -1,6 +1,6 @@
 //! Prototype: find clusters of the same ELM class ("landing strips").
 //!
-//!   melm-clusters PROTEINS.fasta [--library LIBRARY.json] [--shuffles N]
+//!   ostinato bench clusters PROTEINS.fasta [--library LIBRARY.json] [--shuffles N]
 //!                 [--min-sites N] [--report-p P] [--benchmark]
 //!
 //! For each protein and ELM class with at least --min-sites sites (merged
@@ -47,8 +47,7 @@ struct Found {
     sequence_of_sites: Vec<String>,
 }
 
-fn main() {
-    let args: Vec<String> = std::env::args().collect();
+pub fn run(args: Vec<String>) {
     let (mut library_path, mut shuffles, mut min_sites, mut report_p, mut benchmark, mut input) =
         (default_library_path(), 49u32, 3usize, 0.02f64, false, None);
     let mut i = 1;
@@ -76,7 +75,7 @@ fn main() {
         i += 1;
     }
     let Some(input) = input else {
-        eprintln!("usage: melm-clusters PROTEINS.fasta [--library FILE] [--shuffles N] [--min-sites N] [--report-p P] [--benchmark]");
+        eprintln!("usage: ostinato bench clusters PROTEINS.fasta [--library FILE] [--shuffles N] [--min-sites N] [--report-p P] [--benchmark]");
         std::process::exit(2);
     };
     let library = Library::load(&library_path)

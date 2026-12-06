@@ -1,27 +1,33 @@
-//! Prototype: cassettes and landing strips, per protein and per cassette.
+//! The ostinato report: repeats, cassettes, motif arrays and architecture,
+//! per protein and per cassette.
 //!
-//!   melm-cassettes PROTEINS.fasta [--library LIB.json] [--disorder SCORES.tsv]
-//!                  [--shuffles N] [--threshold Z] [--tsv DIR] [--json DIR]
-//!                  [--include-ordered]
+//!   ostinato PROTEINS.fasta [--library LIB.json] [--disorder SCORES.tsv]
+//!            [--shuffles N] [--threshold Z] [--tsv DIR] [--json DIR]
+//!            [--include-ordered] [--all-repeats]
+//!
+//! Methods and results are described in OSTINATO.md.
 //!
 //! For each protein:
 //! 1. Disorder per residue: FoldIndex, or imported scores (--disorder, a TSV
 //!    of protein, 1-based position, score 0-1; at least 0.5 = disordered).
-//! 2. Repeat regions from the composition-corrected periodogram (EDSSMat62),
-//!    thresholded from block shuffles of the input (or --threshold).
-//! 3. Each region is classed as coiled-coil-like (hydrophobic heptad a/d
-//!    positions), a disordered cassette, or structured (skipped unless
-//!    --include-ordered). Cassettes are cut into units by wraparound
-//!    alignment, and each ELM class with sites in them is placed in the unit:
-//!    periodic, degenerate, unit-specific or scattered, with occupancy, phase
-//!    coherence (alignment and modulo), spacing and agreement across units, plus a text
-//!    cartoon of the aligned units. Coiled coils report the heptad position
-//!    of modification (MOD_) sites.
-//! 4. Clusters of one ELM class (landing strips), calibrated on block
-//!    shuffles, related to the cassettes (inside one and in phase, a strip
-//!    with no sequence repeat, or partly inside), with spacing against the
-//!    period, and co-clustering of classes split into shared versus distinct
-//!    sites.
+//! 2. Repeats: the composition-corrected periodogram (EDSSMat62, threshold
+//!    from block shuffles or --threshold) proposes seeds; each is grown by
+//!    gapped wraparound alignment and kept if its gapped score beats
+//!    shuffles of its residues. Homopolymers and 2-3 residue repeats are
+//!    low-complexity tracts; predicted-ordered repeats are structured
+//!    (skipped unless --include-ordered).
+//! 3. Repeats with two complete units and an ELM class in phase with the
+//!    unit are ELM cassettes: aligned units, motif placement (periodic,
+//!    degenerate, unit variant, unit-specific, scattered), unit subtypes,
+//!    composite units, a cartoon, and groups of cassettes sharing a unit.
+//!    Other repeats are plain repeats (--all-repeats analyses them too).
+//! 4. Coiled coils, with modification sites by heptad position.
+//! 5. Motif clusters (landing strips) calibrated on block shuffles, related
+//!    to the repeats, and co-clustering of classes.
+//! 6. Motif-anchored arrays: dense strips not explained by a repeat, with
+//!    their spacing and whether the flanking sequence and the structural
+//!    context repeat across the copies.
+//! 7. The architecture: an end-to-end schematic and a linear summary.
 
 use melm::assign::{Assigner, Filters, Regions};
 use melm::cassettes::{self, AlignSettings, MotifInCassette, MotifKind, UnitTypes};
@@ -79,8 +85,7 @@ struct Options {
     input: String,
 }
 
-fn parse_args() -> Options {
-    let args: Vec<String> = std::env::args().collect();
+fn parse_args(args: Vec<String>) -> Options {
     let mut o = Options {
         library: default_library_path(),
         disorder: None,
@@ -127,7 +132,7 @@ fn parse_args() -> Options {
         i += 1;
     }
     if o.input.is_empty() {
-        eprintln!("usage: melm-cassettes PROTEINS.fasta [--library FILE] [--disorder SCORES.tsv] [--shuffles N] [--threshold Z] [--tsv DIR] [--json DIR] [--include-ordered]");
+        eprintln!("usage: ostinato PROTEINS.fasta [--library FILE] [--disorder SCORES.tsv] [--shuffles N] [--threshold Z] [--tsv DIR] [--json DIR] [--include-ordered]");
         std::process::exit(2);
     }
     o
@@ -622,8 +627,8 @@ fn short(pattern: &str) -> String {
     }
 }
 
-fn main() {
-    let o = parse_args();
+pub fn run(args: Vec<String>) {
+    let o = parse_args(args);
     let library = Library::load(&o.library)
         .expect("library")
         .expect("library exists");

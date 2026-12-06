@@ -2,7 +2,7 @@
 # Benchmark ELM match scores against ELM's annotated instances, using the
 # bundled library (.elm.json) and the instance proteins' sequences.
 #
-#   dev/benchmark-stats.sh [INSTANCE_PROTEINS.fasta] [melm-benchmark options...]
+#   dev/benchmark-stats.sh [INSTANCE_PROTEINS.fasta] [ostinato bench stats options...]
 #
 # The FASTA is ELM's instances.fasta (http://elm.eu.org/instances.fasta?q=*);
 # it's downloaded (to .fatpack/, which git ignores) if not given. Options:
@@ -21,5 +21,5 @@ if [ -z "$proteins" ]; then
         curl -fsSL "${base%/}/instances.fasta?q=*" -o "$proteins"
     fi
 fi
-(cd "$root/rust" && cargo build --release --quiet --bin melm-benchmark)
-"$root/rust/target/release/melm-benchmark" "$root/.elm.json" "$proteins" "$@"
+(cd "$root/rust" && cargo build --release --quiet --bin ostinato)
+"$root/rust/target/release/ostinato" bench stats "$root/.elm.json" "$proteins" "$@"

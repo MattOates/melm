@@ -4,7 +4,8 @@ melm only sees a sequence: no orthologues, structure or proteome. This
 benchmark asks which statistics, computed from the sequence alone, best
 separate real ELM instances from the rest of what melm reports.
 
-Run it with `dev/benchmark-stats.sh` (it builds `melm-benchmark`, and
+Run it with `dev/benchmark-stats.sh` (it builds `ostinato` and runs
+`ostinato bench stats`, and
 downloads ELM's instance proteins if you don't pass a FASTA).
 
 ## Method

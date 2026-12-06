@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Draw cassette cartoons and protein architectures from melm-cassettes --json output.
+"""Draw cassette cartoons and protein architectures from ostinato --json output.
 
     python3 dev/plot-cassette.py CASSETTE.json [NAME_architecture.json ...] --out DIR
 
