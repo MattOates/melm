@@ -234,15 +234,22 @@ also carry exceptions (degenerate, unit-variant or one-off motifs).
 
 ## Minimal criterion: an ELM class in phase with the unit
 
-Repeats are only of interest as carriers of motifs. A cassette is reported
-only if it has at least two complete units (residues in at least 70% of the
-columns) and at least one ELM class in phase with the unit (periodic,
-degenerate or unit variant). Other repeats are listed in one line per
-protein and left out of families, subtypes and the schematic;
-`--all-repeats` keeps them. A looser rule, "ELM sites beyond chance",
-let in spurious cassettes: a single match of a rare class is "beyond
+Repeats are of interest as carriers of motifs. A repeat is an **ELM
+cassette**, which gets the full analysis (motif table, cartoon, families,
+subtypes), only if it has at least two complete units (residues in at
+least 70% of the columns) and at least one ELM class in phase with the
+unit (periodic, degenerate or unit variant).
+
+Every other repeat found outside folded domains is still reported, as a
+**plain repeat** (`r1`, `r2`, ...). It gets one line with its period, unit
+count and consensus, an `r` on the schematic, a dashed outline in the plot
+and the class `plain repeat` in the TSV and JSON. Plain repeats stay out of
+families and subtypes, and motif clusters say when they contain one ("landing
+strip containing plain repeat r2"). `--all-repeats` gives plain repeats the
+full analysis. The looser rule tried first, "ELM sites beyond chance", let
+in spurious cassettes, because a single match of a rare class is "beyond
 chance" on its own (Phactr1's residues 1-16, one full unit with five
-one-off rare-class matches).
+one-off rare-class matches, is now plain repeat r1).
 
 **Phase in short cassettes.** A Rayleigh test can't reach significance
 with 3-4 sites even when they share a column, so it missed Phactr1's RPEL
@@ -253,13 +260,17 @@ the binomial tail of that count with window width/period per unit, times
 the number of windows. For the RPEL triple that's 38 × (3/38)³ = 0.019, so
 LIG_Actin_RPEL_3 is periodic. The smaller of the two p-values is used.
 
-On the ELM proteins this leaves **110 cassettes in 88 proteins**. The
+On the ELM proteins this gives **110 ELM cassettes in 88 proteins**,
+alongside 248 plain repeats, 206 structured repeats and 272 low-complexity
+tracts. 121 plain repeats lie inside an ELM landing strip. Eps15R is one
+example: its DPF repeat (`DPFQNDPPFKS`, 3 units) has too few units for any
+phase test, but sits in a 21-site AP2 strip. The
 commonest periodic classes are LIG_SH3_3 (17 cassettes), DOC_WW_Pin1_4
 (14), LIG_FHA_2 (12), MOD_ProDKin_1 and LIG_WD40_WDR5_VDV_2 (11 each).
 Interleaved families remain in SRRM2 (A B A) and a *P. falciparum* protein
 (Q8I492, A B C D C A A). 10 cassettes have interleaved unit subtypes,
-including titin's PEVK cassettes, IWS1 and CCDC8. Nsp1's NxFG cassette,
-Pan1's TQPVQP cassette and Eps15R's two-unit DPF cassette drop out.
+including titin's PEVK cassettes, IWS1 and CCDC8. Nsp1's NxFG repeat,
+Pan1's TQPVQP repeat and Eps15R's DPF repeat are reported as plain repeats.
 
 ## Several cassettes in one protein: the architecture view
 

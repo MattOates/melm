@@ -161,6 +161,17 @@ def plot_architecture(doc, path, region=None):
 
     for c in cassettes:
         width = c["end"] - c["start"] + 1
+        if c.get("class") == "plain repeat":
+            # A repeat with no ELM class in phase: outlined, not filled
+            ax.add_patch(Rectangle((c["start"], cassette_y - 0.25), width, 0.5, facecolor="white", edgecolor="#555555", linestyle="--", linewidth=0.8, zorder=2))
+            text = f"{c['label']} p{c['period']}×{len(c['units'] or [])}"
+            centre, half = c["start"] + width / 2, len(text) * per_char / 2
+            for k, spans in enumerate(levels):
+                if place(spans, centre - half, centre + half):
+                    spans.append((centre - half, centre + half))
+                    ax.text(centre, cassette_y + 0.38 + 0.42 * k, text, ha="center", va="bottom", fontsize=7, color="#555555")
+                    break
+            continue
         if c["family"] is None:
             ax.add_patch(Rectangle((c["start"], cassette_y - 0.25), width, 0.5, facecolor="#dddddd", edgecolor="#777777", hatch="///", linewidth=0.6, zorder=2))
             continue
@@ -216,8 +227,9 @@ def plot_architecture(doc, path, region=None):
                 ax.add_patch(Rectangle((start, y - 0.22), max(end - start + 1, view / 400), 0.44, facecolor="#d62728", linewidth=0))
 
     shown = {c["family"] for c in cassettes}
-    handles = [Patch(facecolor=FAMILY_COLOURS[i % len(FAMILY_COLOURS)], edgecolor="black", label=f"family {f}") for i, f in enumerate(families) if f in shown]
+    handles = [Patch(facecolor=FAMILY_COLOURS[i % len(FAMILY_COLOURS)], edgecolor="black", label=f"ELM cassette family {f}") for i, f in enumerate(families) if f in shown]
     handles += [
+        Patch(facecolor="white", edgecolor="#555555", linestyle="--", label="plain repeat (no ELM in phase)"),
         Patch(facecolor="#dddddd", hatch="///", edgecolor="#777777", label="structured repeat"),
         Patch(facecolor="#9a9a9a", label="low-complexity tract"),
         Patch(facecolor="#9fb8d3", edgecolor="black", label="lighter: unit subtype b/c"),

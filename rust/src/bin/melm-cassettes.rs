@@ -161,6 +161,8 @@ struct CassetteReport {
     label: String,
     /// Carries ELM motifs (in phase with the unit, or beyond chance)
     elm_bearing: bool,
+    /// Given the full cassette analysis (ELM-bearing, or --all-repeats)
+    analysed: bool,
     /// The unit is made of sub-units in a regular pattern of subtypes
     composite: Option<Composite>,
     /// Unit subtypes (significant or not), in an irregular order if `composite` is None
@@ -179,6 +181,24 @@ struct Composite {
 }
 
 impl CassetteReport {
+    /// A repeat detected outside folded domains that carries no ELM class
+    /// in phase with its unit
+    fn plain(&self) -> bool {
+        !self.analysed && self.kind != CassetteKind::Structured
+    }
+
+    fn class(&self) -> &'static str {
+        if self.analysed && self.elm_bearing {
+            "ELM cassette"
+        } else if self.analysed {
+            "repeat (analysed with --all-repeats)"
+        } else if self.plain() {
+            "plain repeat"
+        } else {
+            "structured repeat"
+        }
+    }
+
     /// Significant subtypes in an irregular order (AAABABAABB)
     fn mixed(&self) -> Option<&UnitTypes> {
         self.types
@@ -227,8 +247,6 @@ struct ProteinReport {
     /// Homopolymer and short degenerate repeats: periodic sequence with no
     /// unit for motifs to repeat in, kept out of the cassette analysis
     tracts: Vec<Tract>,
-    /// Repeats carrying no ELM motif, not reported (start, end, period)
-    without_elm: Vec<(usize, usize, usize)>,
 }
 
 struct Tract {
@@ -483,7 +501,6 @@ fn analyse(
         similarities: Vec::new(),
         subtype_matches: Vec::new(),
         tracts: Vec::new(),
-        without_elm: Vec::new(),
     };
     if len == 0 {
         return report;
@@ -603,6 +620,7 @@ fn analyse(
             cartoon: String::new(),
             label: String::new(),
             elm_bearing: false,
+            analysed: false,
             composite: None,
             types: None,
         };
@@ -716,9 +734,17 @@ fn analyse(
             c.alignment = Some(alignment);
             c.elm_bearing = elm_bearing && c.alignment.as_ref().unwrap().full_units() >= 2;
         }
-        if !c.elm_bearing && !o.all_repeats {
-            report.without_elm.push((c.start, c.end, c.period));
-            continue;
+        // Repeats without an in-phase ELM class are still reported, as
+        // plain repeats: no motif table, families or subtypes
+        c.analysed = c.elm_bearing || (o.all_repeats && c.alignment.is_some());
+        if !c.analysed && c.kind != CassetteKind::Structured {
+            c.composite = None;
+            c.types = None;
+            c.cartoon.clear();
+            c.label = format!(
+                "r{}",
+                report.cassettes.iter().filter(|x| x.plain()).count() + 1
+            );
         }
         report.cassettes.push(c);
     }
@@ -786,7 +812,7 @@ fn analyse(
         let mut cassette = None;
         let mut spacing_periods = None;
         let span = (cl.end - cl.start + 1) as f64;
-        let contained: Vec<&str> = report
+        let contained: Vec<String> = report
             .cassettes
             .iter()
             .filter(|c| {
@@ -794,10 +820,16 @@ fn analyse(
                     && c.start >= cl.start
                     && c.end <= cl.end
             })
-            .map(|c| c.id.as_str())
+            .map(|c| {
+                if c.plain() {
+                    format!("plain repeat {}", c.label)
+                } else {
+                    format!("cassette {}", c.id)
+                }
+            })
             .collect();
         if !contained.is_empty() {
-            relation = format!("landing strip containing cassette {}", contained.join(", "));
+            relation = format!("landing strip containing {}", contained.join(", "));
         }
         if let Some((c, overlap)) = report
             .cassettes
@@ -833,7 +865,12 @@ fn analyse(
                     ),
                     _ if !contained.is_empty() => relation.clone(),
                     _ => format!(
-                        "partly in cassette, not in phase ({:.0}% inside)",
+                        "partly in {}, not in phase ({:.0}% inside)",
+                        if c.plain() {
+                            "plain repeat"
+                        } else {
+                            "cassette"
+                        },
                         overlap * 100.0
                     ),
                 };
@@ -908,7 +945,7 @@ fn analyse(
 /// similarity and label them A1, B1, A2, ... in sequence order
 fn assign_families(report: &mut ProteinReport, matrix: &Matrix) {
     let aligned: Vec<usize> = (0..report.cassettes.len())
-        .filter(|&i| report.cassettes[i].alignment.is_some())
+        .filter(|&i| report.cassettes[i].alignment.is_some() && report.cassettes[i].analysed)
         .collect();
     let mut family: Vec<usize> = (0..report.cassettes.len()).collect();
     fn root(f: &mut [usize], mut i: usize) -> usize {
@@ -1040,6 +1077,8 @@ fn architecture(r: &ProteinReport) -> String {
                 .map(|c| {
                     if c.label.is_empty() {
                         '#'
+                    } else if c.plain() {
+                        'r'
                     } else {
                         family_of(&c.label)
                     }
@@ -1134,7 +1173,7 @@ fn architecture(r: &ProteinReport) -> String {
             })
         );
     }
-    let legend = "  disorder ~ disordered, = ordered; cassettes by family letter, # structured repeat (not analysed); low-complexity tracts by main residue; unit subtypes a/b/c; coils h; clusters * site, - cluster span";
+    let legend = "  disorder ~ disordered, = ordered; ELM cassettes by family letter, r plain repeat (no ELM in phase), # structured repeat; low-complexity tracts by main residue; unit subtypes a/b/c; coils h; clusters * site, - cluster span";
     let _ = writeln!(out, "{legend}");
 
     // Linear order: N-term, cassettes and linkers, C-term
@@ -1180,8 +1219,11 @@ fn architecture(r: &ProteinReport) -> String {
     let _ = writeln!(out, "  {line}");
 
     // Families: members, similarity, and how they're arranged
-    let labelled: Vec<&CassetteReport> =
-        r.cassettes.iter().filter(|c| !c.label.is_empty()).collect();
+    let labelled: Vec<&CassetteReport> = r
+        .cassettes
+        .iter()
+        .filter(|c| c.analysed && !c.label.is_empty())
+        .collect();
     let mut order: Vec<char> = Vec::new();
     for c in &labelled {
         let f = family_of(&c.label);
@@ -1301,15 +1343,16 @@ fn render(r: &ProteinReport) -> String {
     let active: Vec<&CassetteReport> = r
         .cassettes
         .iter()
-        .filter(|c| c.alignment.is_some())
+        .filter(|c| c.alignment.is_some() && c.analysed)
         .collect();
     let skipped: Vec<&CassetteReport> = r
         .cassettes
         .iter()
-        .filter(|c| c.alignment.is_none())
+        .filter(|c| c.kind == CassetteKind::Structured && !c.analysed)
         .collect();
+    let plain: Vec<&CassetteReport> = r.cassettes.iter().filter(|c| c.plain()).collect();
     if r.cassettes.is_empty() {
-        let _ = writeln!(out, "No ELM-bearing repeat cassettes.");
+        let _ = writeln!(out, "No repeats.");
     }
     for c in &skipped {
         let _ = writeln!(
@@ -1324,16 +1367,31 @@ fn render(r: &ProteinReport) -> String {
             c.complexity
         );
     }
-    if !r.without_elm.is_empty() {
-        let list: Vec<String> = r
-            .without_elm
-            .iter()
-            .map(|w| format!("{}-{} p{}", w.0, w.1, w.2))
-            .collect();
+    for c in &plain {
+        let (units, consensus) = c.alignment.as_ref().map_or_else(
+            || {
+                (
+                    format!("~{}", (c.end - c.start + 1) / c.period.max(1)),
+                    String::new(),
+                )
+            },
+            |a| {
+                (
+                    a.units.len().to_string(),
+                    format!(
+                        ", consensus {}",
+                        a.columns
+                            .iter()
+                            .map(|col| col.consensus as char)
+                            .collect::<String>()
+                    ),
+                )
+            },
+        );
         let _ = writeln!(
             out,
-            "Repeats without an ELM class in phase with the unit (not reported; --all-repeats to show): {}",
-            list.join(", ")
+            "Plain repeat {} {}-{}: period {}, {} units{}, {:.0}% predicted disordered; no ELM class in phase with the unit",
+            c.label, c.start, c.end, c.period, units, consensus, c.disorder * 100.0
         );
     }
     if !r.tracts.is_empty() {
@@ -1541,7 +1599,7 @@ fn write_tsv<'a>(
         coiled,
         "protein\tstart\tend\theptad_score\tdisorder\tcomplexity\tmod_sites\toverlapping_clusters"
     )?;
-    writeln!(cassettes, "cassette\tprotein\tstart\tend\tperiod\tmax_z\tunits\tdisorder\tcomplexity\theptad\tkind\tperiodic_motifs")?;
+    writeln!(cassettes, "cassette\tprotein\tstart\tend\tperiod\tmax_z\tunits\tdisorder\tcomplexity\theptad\tkind\tclass\tperiodic_motifs")?;
     writeln!(motifs, "cassette\tclass\tkind\tsites\tunits_with\tunits\texpected\tphase_r\tphase_p\tper_unit\tcolumn\tmodulo_r\tmodulo_p\tmean_spacing\tspacing_periods\trelative_conservation\tsite_starts")?;
     writeln!(clusters, "protein\tclass\tstart\tend\tsites\texpected\tscore\tp_block\tdisorder\tmean_spacing\tspacing_sd\tspacing_cv\tcassette\tspacing_periods\trelation\tsite_starts")?;
     writeln!(
@@ -1559,7 +1617,7 @@ fn write_tsv<'a>(
                 .collect();
             writeln!(
                 cassettes,
-                "{}\t{}\t{}\t{}\t{}\t{:.2}\t{}\t{:.3}\t{:.3}\t{:.3}\t{}\t{}",
+                "{}\t{}\t{}\t{}\t{}\t{:.2}\t{}\t{:.3}\t{:.3}\t{:.3}\t{}\t{}\t{}",
                 c.id,
                 r.accession,
                 c.start,
@@ -1571,6 +1629,7 @@ fn write_tsv<'a>(
                 c.complexity,
                 c.heptad,
                 c.kind.label(),
+                c.class(),
                 periodic.join(",")
             )?;
             for (m, e) in &c.motifs {
@@ -1635,7 +1694,8 @@ fn architecture_json(r: &ProteinReport) -> serde_json::Value {
                 .mixed()
                 .map(|t| serde_json::json!({"types": t.types, "pattern": t.pattern, "p": t.p, "arrangement": arrangement(&t.pattern)}));
             serde_json::json!({
-                "id": c.id, "label": c.label, "family": if c.label.is_empty() { None } else { Some(family_of(&c.label).to_string()) },
+                "id": c.id, "label": c.label, "class": c.class(),
+                "family": if c.label.is_empty() || c.plain() { None } else { Some(family_of(&c.label).to_string()) },
                 "start": c.start, "end": c.end, "period": c.period, "z": c.max_z, "kind": c.kind.label(),
                 "units": c.alignment.as_ref().map(|a| a.units.iter().map(|u| [u.start, u.end]).collect::<Vec<_>>()),
                 "periodic_motifs": c.motifs.iter().filter(|m| m.0.kind == MotifKind::Periodic).map(|m| m.0.class.clone()).collect::<Vec<_>>(),
@@ -1693,7 +1753,11 @@ fn write_json<'a>(
                 serde_json::to_string_pretty(&architecture_json(r)).unwrap(),
             )?;
         }
-        for c in r.cassettes.iter().filter(|c| c.alignment.is_some()) {
+        for c in r
+            .cassettes
+            .iter()
+            .filter(|c| c.alignment.is_some() && c.analysed)
+        {
             let a = c.alignment.as_ref().unwrap();
             let units: Vec<serde_json::Value> = a
                 .units
