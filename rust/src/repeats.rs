@@ -276,11 +276,13 @@ pub struct Region {
 }
 
 /// Call repeat regions: runs of positions whose best tolerant z is at
-/// least `threshold` (joining runs separated by up to `max_gap`), each given
-/// its most common period and then trimmed to the positions where that
-/// period itself is significant. Trimming matters because windows grow with
-/// lag, so long lags "see" a repeat from well outside it. Regions must span
-/// at least 1.5 periods.
+/// least `threshold` (joining runs separated by up to `max_gap`), split
+/// wherever the locally dominant period changes, so cassettes of different
+/// periods that are adjacent or interleaved come out separately. Each
+/// segment is given its most common period and trimmed to the positions
+/// where that period itself is significant (windows grow with lag, so long
+/// lags "see" a repeat from well outside it). Regions must span at least 1.5
+/// periods.
 pub fn regions(
     periodogram: &Periodogram,
     best: &[(usize, f32)],
@@ -288,6 +290,19 @@ pub fn regions(
     max_gap: usize,
     tolerance: f64,
 ) -> Vec<Region> {
+    // Periods count as the same when they differ by at most 15% of the
+    // larger (at least 1): periods 9 and 11 stay apart, while a period that
+    // wobbles between 97 and 112 stays together
+    let same = |a: usize, b: usize| (a.abs_diff(b) as f64) <= (0.15 * a.max(b) as f64).max(1.0);
+    // Harmonics (p and 2p, 3p): merged only where segments are adjacent, so a
+    // cassette isn't split where its period estimate flips to a harmonic
+    let harmonic = |a: usize, b: usize| {
+        let (short, long) = (a.min(b).max(1), a.max(b));
+        let k = (long as f64 / short as f64).round() as usize;
+        k >= 2 && same(long, k * short)
+    };
+    // Positions either side whose periods vote on a position's local period
+    const SMOOTH: usize = 10;
     let mut regions = Vec::new();
     let mut i = 0;
     while i < best.len() {
@@ -305,36 +320,83 @@ pub fn regions(
             j += 1;
         }
         i = end + 1;
-        let mut votes = std::collections::HashMap::new();
-        for b in best[start..=end]
-            .iter()
-            .filter(|b| b.1 >= threshold && b.0 > 0)
-        {
-            *votes.entry(b.0).or_insert(0usize) += 1;
+
+        // Local period: the period most nearby positions agree with
+        let raw: Vec<Option<usize>> = (start..=end)
+            .map(|k| (best[k].1 >= threshold && best[k].0 > 0).then_some(best[k].0))
+            .collect();
+        let smoothed: Vec<Option<usize>> = (0..raw.len())
+            .map(|k| {
+                let window: Vec<usize> = raw
+                    [k.saturating_sub(SMOOTH)..(k + SMOOTH + 1).min(raw.len())]
+                    .iter()
+                    .flatten()
+                    .copied()
+                    .collect();
+                window.iter().copied().max_by_key(|&c| {
+                    (
+                        window.iter().filter(|&&p| same(c, p)).count(),
+                        std::cmp::Reverse(c),
+                    )
+                })
+            })
+            .collect();
+        // Segments with a consistent local period
+        let mut segments: Vec<(usize, usize, usize)> = Vec::new();
+        for (k, label) in smoothed.iter().enumerate() {
+            match (label, segments.last_mut()) {
+                (Some(p), Some(last)) if last.1 + 1 == k && same(*p, last.2) => last.1 = k,
+                (Some(p), _) => segments.push((k, k, *p)),
+                (None, _) => {}
+            }
         }
-        let Some(period) = votes
-            .into_iter()
-            .max_by_key(|&(p, n)| (n, std::cmp::Reverse(p)))
-            .map(|v| v.0)
-        else {
-            continue;
-        };
-        // Trim to where the period itself is significant
-        let at_period = |k: usize| periodogram.tolerant(period, k, tolerance) >= threshold;
-        let Some(first) = (start..=end).find(|&k| at_period(k)) else {
-            continue;
-        };
-        let last = (start..=end).rev().find(|&k| at_period(k)).unwrap();
-        let max_z = (first..=last)
-            .map(|k| periodogram.tolerant(period, k, tolerance))
-            .fold(f32::NEG_INFINITY, f32::max);
-        if (last - first + 1) as f64 >= 1.5 * period as f64 {
-            regions.push(Region {
-                start: first + 1,
-                end: last + 1,
-                period,
-                max_z,
-            });
+        // Merge adjacent segments whose periods are harmonics of each other
+        let mut merged: Vec<(usize, usize, usize)> = Vec::new();
+        for seg in segments {
+            match merged.last_mut() {
+                Some(last)
+                    if seg.0 <= last.1 + SMOOTH + 1
+                        && (same(seg.2, last.2) || harmonic(seg.2, last.2)) =>
+                {
+                    // Keep the period of the longer part
+                    if seg.1 - seg.0 > last.1 - last.0 {
+                        last.2 = seg.2;
+                    }
+                    last.1 = seg.1;
+                }
+                _ => merged.push(seg),
+            }
+        }
+        for (from, to, _) in merged {
+            let mut votes = std::collections::HashMap::new();
+            for p in raw[from..=to].iter().flatten() {
+                *votes.entry(*p).or_insert(0usize) += 1;
+            }
+            let Some(period) = votes
+                .into_iter()
+                .max_by_key(|&(p, n)| (n, std::cmp::Reverse(p)))
+                .map(|v| v.0)
+            else {
+                continue;
+            };
+            let (s0, e0) = (start + from, start + to);
+            // Trim to where the period itself is significant
+            let at_period = |k: usize| periodogram.tolerant(period, k, tolerance) >= threshold;
+            let Some(first) = (s0..=e0).find(|&k| at_period(k)) else {
+                continue;
+            };
+            let last = (s0..=e0).rev().find(|&k| at_period(k)).unwrap();
+            let max_z = (first..=last)
+                .map(|k| periodogram.tolerant(period, k, tolerance))
+                .fold(f32::NEG_INFINITY, f32::max);
+            if (last - first + 1) as f64 >= 1.5 * period as f64 {
+                regions.push(Region {
+                    start: first + 1,
+                    end: last + 1,
+                    period,
+                    max_z,
+                });
+            }
         }
     }
     regions
@@ -383,6 +445,44 @@ mod tests {
         assert_eq!(found.len(), 1, "{found:?}");
         assert_eq!(found[0].period, 7);
         assert!(found[0].start > 120 && found[0].end < 240, "{found:?}");
+    }
+
+    #[test]
+    fn adjacent_cassettes_of_different_periods_are_separated() {
+        let mut rng = Rng::new(21);
+        let mutate = |rng: &mut Rng, unit: &[u8]| -> Vec<u8> {
+            unit.iter()
+                .map(|&r| {
+                    if rng.below(10) == 0 {
+                        ALPHABET[rng.below(20)]
+                    } else {
+                        r
+                    }
+                })
+                .collect()
+        };
+        let mut seq = random_sequence(&mut rng, 80);
+        for _ in 0..8 {
+            let u = mutate(&mut rng, b"YSPTSPS");
+            seq.extend(u);
+        }
+        for _ in 0..7 {
+            let u = mutate(&mut rng, b"DPFGSAKSDEE");
+            seq.extend(u);
+        }
+        for _ in 0..8 {
+            let u = mutate(&mut rng, b"KPAFSFGAK");
+            seq.extend(u);
+        }
+        seq.extend(random_sequence(&mut rng, 80));
+        let p = periodogram(&seq, &Matrix::edssmat62(), &Settings::default());
+        let found = regions(&p, &p.best(0.15, 0.8, 4.0), 5.0, 5, 0.15);
+        let periods: Vec<usize> = found.iter().map(|r| r.period).collect();
+        assert_eq!(periods, vec![7, 11, 9], "{found:?}");
+        // Each region sits over its own block (blocks start at 81, 137, 214)
+        assert!(found[0].start < 100 && found[0].end < 150, "{found:?}");
+        assert!(found[1].start > 125 && found[1].end < 225, "{found:?}");
+        assert!(found[2].start > 200, "{found:?}");
     }
 
     #[test]
