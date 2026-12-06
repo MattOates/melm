@@ -72,6 +72,24 @@ impl Matrix {
         Matrix { scores }
     }
 
+    /// The charge alphabet: +1 for residues of the same charge (K/R with
+    /// K/R, D/E with D/E), -1 for opposite charges, 0 if either is neutral.
+    /// The periodogram with this matrix finds periodic charge patterns
+    /// whatever the residues.
+    pub fn charge() -> Matrix {
+        let q: Vec<f64> = ALPHABET
+            .iter()
+            .map(|&r| f64::from(crate::charge::charge(r)))
+            .collect();
+        let mut scores = [[0.0; 20]; 20];
+        for a in 0..20 {
+            for b in 0..20 {
+                scores[a][b] = q[a] * q[b];
+            }
+        }
+        Matrix { scores }
+    }
+
     pub fn score(&self, a: usize, b: usize) -> f64 {
         self.scores[a][b]
     }

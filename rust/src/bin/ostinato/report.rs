@@ -291,6 +291,14 @@ impl MotifArray {
 }
 
 const FLANK: usize = 6;
+/// Charge blocks (Lyons et al. 2023): windows of CHARGE_WINDOW with net
+/// charge per residue at least CHARGE_BLOCK in magnitude, merged; disordered regions of at least
+/// CHARGE_MIN_REGION residues with at least CHARGE_MIN_FCR charged
+const CHARGE_WINDOW: usize = 10;
+const CHARGE_BLOCK: f64 = 0.5;
+const CHARGE_MIN_REGION: usize = 50;
+const CHARGE_MIN_FCR: f64 = 0.1;
+const CHARGE_P: f64 = 0.01;
 const MIN_ARRAY_SITES: usize = 4;
 /// Sites of an array are close: median gap at most this
 const MAX_ARRAY_GAP: usize = 30;
@@ -545,6 +553,11 @@ struct ProteinReport {
     tracts: Vec<Tract>,
     /// Motif-anchored arrays: landing strips not explained by a repeat
     arrays: Vec<MotifArray>,
+    /// Charge patterning of each disordered region
+    charge_patterns: Vec<melm::charge::ChargePattern>,
+    /// Periodic charge patterns (charge alphabet periodogram), with whether
+    /// a sequence repeat or tract covers most of them
+    charge_repeats: Vec<(repeats::Region, bool)>,
 }
 
 struct Tract {
@@ -653,12 +666,14 @@ pub fn run(args: Vec<String>) {
     let total: usize = records.iter().map(|r| r.sequence.len()).sum();
     let shuffles = (5_000_000 / total.max(1)).clamp(1, 10);
     let next = AtomicUsize::new(0);
-    let nulls = Mutex::new((Vec::new(), Vec::new()));
+    let charge_matrix = Matrix::charge();
+    let nulls = Mutex::new((Vec::new(), Vec::new(), Vec::new()));
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
     std::thread::scope(|scope| {
         for _ in 0..threads {
             scope.spawn(|| {
-                let (mut null, mut heptad_null) = (Vec::new(), Vec::new());
+                let (mut null, mut heptad_null, mut charge_null) =
+                    (Vec::new(), Vec::new(), Vec::new());
                 loop {
                     let k = next.fetch_add(1, Ordering::Relaxed);
                     let Some(r) = records.get(k) else { break };
@@ -674,15 +689,22 @@ pub fn run(args: Vec<String>) {
                             );
                         }
                         heptad_null.extend(cassettes::heptad_windows(&s, HEPTAD_WINDOW));
+                        charge_null.extend(
+                            periodogram(&s, &charge_matrix, &settings)
+                                .best(TOLERANCE, HARMONIC_RATIO, MIN_Z)
+                                .iter()
+                                .map(|b| b.1 as f64),
+                        );
                     }
                 }
                 let mut n = nulls.lock().unwrap();
                 n.0.extend(null);
                 n.1.extend(heptad_null);
+                n.2.extend(charge_null);
             });
         }
     });
-    let (null, mut heptad_null) = nulls.into_inner().unwrap();
+    let (null, mut heptad_null, mut charge_null) = nulls.into_inner().unwrap();
     let quantile = |v: &mut Vec<f64>, q: f64| {
         v.sort_by(|a, b| a.partial_cmp(b).unwrap());
         v.get(((v.len() as f64 - 1.0) * q) as usize)
@@ -694,8 +716,9 @@ pub fn run(args: Vec<String>) {
         quantile(&mut n, 0.999) as f32
     });
     let heptad_threshold = quantile(&mut heptad_null, 0.999).max(COILED_COIL);
+    let charge_threshold = (quantile(&mut charge_null, 0.999) as f32).max(MIN_Z);
     eprintln!(
-        "Periodicity threshold z = {threshold:.2}; heptad threshold {heptad_threshold:.2}; disorder from {}",
+        "Periodicity threshold z = {threshold:.2}; charge periodicity {charge_threshold:.2}; heptad threshold {heptad_threshold:.2}; disorder from {}",
         if imported.is_some() { "imported scores" } else { "FoldIndex" }
     );
 
@@ -722,6 +745,7 @@ pub fn run(args: Vec<String>) {
                         &matrix,
                         &settings,
                         threshold,
+                        charge_threshold,
                         heptad_threshold,
                         imported.as_ref(),
                     );
@@ -756,6 +780,7 @@ fn analyse(
     matrix: &Matrix,
     settings: &Settings,
     threshold: f32,
+    charge_threshold: f32,
     heptad_threshold: f64,
     imported: Option<&HashMap<String, Vec<(usize, f64)>>>,
 ) -> ProteinReport {
@@ -800,6 +825,8 @@ fn analyse(
         subtype_matches: Vec::new(),
         tracts: Vec::new(),
         arrays: Vec::new(),
+        charge_patterns: Vec::new(),
+        charge_repeats: Vec::new(),
     };
     if len == 0 {
         return report;
@@ -1392,6 +1419,36 @@ fn analyse(
         k += 1;
     }
 
+    // Charge patterning: blocks and their alternation in each disordered
+    // region, and periodic charge patterns
+    for (a, b) in melm::charge::disordered_regions(&dis, CHARGE_MIN_REGION, 10) {
+        let p = melm::charge::pattern(seq, a, b, CHARGE_WINDOW, CHARGE_BLOCK, &mut array_rng, 200);
+        if p.fcr >= CHARGE_MIN_FCR {
+            report.charge_patterns.push(p);
+        }
+    }
+    let charge_periodogram = periodogram(seq, &Matrix::charge(), settings);
+    let charge_best = charge_periodogram.best(TOLERANCE, HARMONIC_RATIO, MIN_Z);
+    for r in repeats::regions(
+        &charge_periodogram,
+        &charge_best,
+        charge_threshold,
+        5,
+        TOLERANCE,
+    ) {
+        let covered = (r.start..=r.end)
+            .filter(|&pos| {
+                report
+                    .cassettes
+                    .iter()
+                    .any(|c| c.start <= pos && pos <= c.end)
+                    || report.tracts.iter().any(|t| t.start <= pos && pos <= t.end)
+            })
+            .count();
+        let sequence_repeat = 2 * covered > r.end - r.start;
+        report.charge_repeats.push((r, sequence_repeat));
+    }
+
     // Co-clustering: overlapping clusters of different classes, split by
     // whether their sites share residues (overlapping patterns) or not
     for i in 0..report.clusters.len() {
@@ -1591,6 +1648,30 @@ fn architecture(r: &ProteinReport) -> String {
             })
         );
     }
+    // Charge blocks of significantly patterned disordered regions
+    let charge_blocks: Vec<melm::charge::Block> = r
+        .charge_patterns
+        .iter()
+        .filter(|p| {
+            p.blocks_p <= CHARGE_P
+                || p.sign_blocks_p <= CHARGE_P
+                || p.sign_alternation_p <= CHARGE_P
+        })
+        .flat_map(|p| p.blocks.iter().copied())
+        .collect();
+    if !charge_blocks.is_empty() {
+        let _ = writeln!(
+            out,
+            "  {:<10}{}",
+            "charge",
+            track(&|from, to| {
+                charge_blocks
+                    .iter()
+                    .find(|b| b.start <= to && from <= b.end)
+                    .map(|b| if b.sign > 0 { '+' } else { '-' })
+            })
+        );
+    }
     // Unit subtypes along mixed and composite cassettes: residue ranges
     // with their subtype letter
     let mut typed: Vec<(usize, usize, char)> = Vec::new();
@@ -1666,7 +1747,7 @@ fn architecture(r: &ProteinReport) -> String {
             })
         );
     }
-    let legend = "  disorder ~ disordered, = ordered; ELM cassettes by group letter, r plain repeat (no ELM in phase), # structured repeat; low-complexity tracts by main residue; unit subtypes a/b/c; coils h; clusters * site, - cluster span";
+    let legend = "  disorder ~ disordered, = ordered; ELM cassettes by group letter, r plain repeat (no ELM in phase), # structured repeat; low-complexity tracts by main residue; charge blocks +/-; unit subtypes a/b/c; coils h; clusters * site, - cluster span";
     let _ = writeln!(out, "{legend}");
 
     // Linear order: N-term, cassettes and linkers, C-term
@@ -2116,6 +2197,59 @@ fn render(r: &ProteinReport) -> String {
             }
         }
     }
+    let patterned: Vec<&melm::charge::ChargePattern> = r
+        .charge_patterns
+        .iter()
+        .filter(|p| {
+            p.blocks_p <= CHARGE_P
+                || p.sign_blocks_p <= CHARGE_P
+                || p.sign_alternation_p <= CHARGE_P
+        })
+        .collect();
+    if !patterned.is_empty() || !r.charge_repeats.is_empty() {
+        let _ = writeln!(
+            out,
+            "\n--- Charge patterning (charge alphabet: + K/R, - D/E; against scrambles of each disordered region)"
+        );
+        for p in &patterned {
+            let mut what = Vec::new();
+            if p.blocks_p <= CHARGE_P {
+                what.push("charges clustered into blocks");
+            }
+            if p.sign_blocks_p <= CHARGE_P || p.sign_alternation_p <= CHARGE_P {
+                what.push("acidic and basic blocks arranged non-randomly");
+            }
+            let _ = writeln!(
+                out,
+                "disordered {:>5}-{:<5} {}: {} blocks ({:.1} in scrambles, p {:.3}), {} sign changes; signs shuffled among charged positions: blocks p {:.3}, sign changes p {:.3}; FCR {:.2}, NCPR {:+.2}",
+                p.start, p.end, what.join("; "), p.blocks.len(), p.blocks_null, p.blocks_p, p.alternations, p.sign_blocks_p, p.sign_alternation_p, p.fcr, p.ncpr
+            );
+            let text = p.block_string();
+            let shown: String = text.chars().take(160).collect();
+            let _ = writeln!(
+                out,
+                "{:<24}blocks: {}{}",
+                "",
+                shown,
+                if text.len() > 160 { " ..." } else { "" }
+            );
+        }
+        for (c, sequence_repeat) in &r.charge_repeats {
+            let _ = writeln!(
+                out,
+                "charge-periodic {:>5}-{:<5} period {} (z {:.1}): {}",
+                c.start,
+                c.end,
+                c.period,
+                c.max_z,
+                if *sequence_repeat {
+                    "the sequence repeats too (cassette or tract)"
+                } else {
+                    "the charge pattern repeats, the sequence does not"
+                }
+            );
+        }
+    }
     if !r.coclusters.is_empty() {
         let _ = writeln!(out, "\n--- Co-clustering classes");
         for (a, b, n, shared, frac, kind) in &r.coclusters {
@@ -2281,6 +2415,15 @@ fn architecture_json(r: &ProteinReport) -> serde_json::Value {
             "spacing": a.spacing, "flank_information": a.flank_information, "flank_p": a.flank_p,
             "flank_logo": a.flank_logo, "divergent": a.divergent, "in_repeats": a.in_repeats, "same_sites": a.same_sites,
             "structure_dispersion": a.structure_dispersion, "structure_null": a.structure_null, "structure_p": a.structure_p,
+        })).collect::<Vec<_>>(),
+        "charge_patterns": r.charge_patterns.iter().map(|p| serde_json::json!({
+            "start": p.start, "end": p.end, "fcr": p.fcr, "ncpr": p.ncpr,
+            "blocks": p.blocks.iter().map(|b| serde_json::json!({"sign": b.sign, "start": b.start, "end": b.end})).collect::<Vec<_>>(),
+            "blocks_p": p.blocks_p, "blocks_null": p.blocks_null, "alternations": p.alternations,
+            "sign_blocks_p": p.sign_blocks_p, "sign_alternation_p": p.sign_alternation_p,
+        })).collect::<Vec<_>>(),
+        "charge_repeats": r.charge_repeats.iter().map(|(c, seq_rep)| serde_json::json!({
+            "start": c.start, "end": c.end, "period": c.period, "z": c.max_z, "sequence_repeats": seq_rep,
         })).collect::<Vec<_>>(),
         "tracts": r.tracts.iter().map(|t| serde_json::json!({"start": t.start, "end": t.end, "residues": t.residues, "name": t.name()})).collect::<Vec<_>>(), "coiled_coils": coils, "clusters": clusters,
     })

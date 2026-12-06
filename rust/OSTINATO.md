@@ -397,6 +397,81 @@ On the full ELM set (3 min 50 s on 4 threads, up from 1 min 50 s for the
 gapped tests), there are 141 ELM cassettes in 116 proteins and 258 plain
 repeats.
 
+## Charge patterning: a repeat layer in the charge alphabet (prototype)
+
+Lyons et al. 2023 (*Cell* 186:327) showed that MED1's disordered region
+forms condensates that take up positive regulators of transcription. The
+partners need **alternating blocks of acidic and basic residues** in their
+disordered regions. Shuffling which charged residues are acidic or basic
+(keeping where the charges sit) abolished partitioning, and adding blocks
+to other proteins conferred it. That is a pattern in the charge alphabet
+(+ K/R, - D/E, 0 the rest) that need not be a sequence repeat.
+
+`src/charge.rs` adds, per disordered region (at least 50 residues, at
+least 10% charged):
+
+- **Blocks** as Lyons et al. define them: every 10-residue window with net
+  charge per residue at least 0.5 in magnitude (a net 5 of 10) is a block
+  of that sign, and overlapping windows of the same sign merge. Their
+  metric was the raw block count, which tracked partitioning best (r² 0.81
+  over 12 regions).
+- **Two nulls, 200 draws each.** Raw block count rises with the fraction of
+  charged residues, so the count is tested twice:
+  - against full scrambles of the region (composition kept): are charges
+    clustered into blocks beyond chance?
+  - against their "charge scramble", signs shuffled among the charged
+    positions: are acidic and basic blocks arranged non-randomly, by
+    number of blocks and sign changes between neighbours, given where the
+    charges are?
+- **Periodic charge patterns**: the repeat periodogram run with a
+  charge-product matrix (same sign +1, opposite -1, neutral 0), threshold
+  from block shuffles. Regions not mostly covered by a sequence repeat or
+  tract are "the charge pattern repeats, the sequence does not".
+
+Results are in a report section, a `charge` track of +/- blocks on the
+schematic and the architecture JSON.
+
+**Lyons et al.'s proteins** (+ partitioned into MED1 condensates, -
+did not):
+
+| protein | region | charged | blocks (scrambles) | full scramble p | sign shuffle: blocks p / sign changes p |
+|---|---|---|---|---|---|
+| CTR9 (+) | 814-1173 | 0.46 | 10 (3.7) | 0.010 | 0.005 / 0.005 |
+| SPT6 (+) | 1-366 | 0.48 | 14 (8.8) | 0.010 | 0.005 / 0.005 |
+| PAF1 (+) | 249-531 | 0.43 | 8 (4.8) | 0.030 | 0.020 / 0.060 |
+| LEO1 (+) | 478-666 | 0.45 | 5 (1.6) | 0.015 | 0.015 / 0.095 |
+| MED1 | 1261-1581 | 0.28 | 3 (0.9) | 0.045 | 0.139 / 0.224 |
+| IWS1 (+) | 1-568 | 0.44 | 10 (10.7) | 0.69 | 0.73 / 0.13 |
+| LEO1 (+) | 1-453 | 0.43 | 10 (9.3) | 0.43 | 0.49 / 1.0 |
+| CDK12 (+) | 1-544 | 0.34 | 6 (4.3) | 0.18 | 0.48 / 0.19 |
+| negatives: FUS, NELFE, EWSR1, p300, MeCP2 | | | at most 4 | all > 0.05 | all > 0.05 |
+
+What this shows:
+
+- **CTR9 and SPT6 are clear.** These are the proteins Lyons et al.
+  engineered with: far more blocks than composition gives, with acidic and
+  basic blocks arranged non-randomly.
+- **PAF1 and LEO1 are marginal**, and no negative region reaches p ≤ 0.05.
+- **For IWS1 and LEO1's N-terminal regions the raw count is a composition
+  effect.** They are so highly charged that scrambles give as many blocks.
+  The block count conflates charge content with pattern, and the nulls
+  separate them.
+- **MED1's own region has few blocks** (at most 3), so the condensate
+  scaffold is not itself blocky by this definition.
+
+FoldIndex splits MED1's disordered region at 1247-1261. Imported disorder
+scores would keep the region whole.
+
+On the 2,728 ELM proteins (3,884 disordered regions tested):
+
+- **Charges clustered into blocks** at p ≤ 0.01: 86 regions.
+- **Acidic and basic arrangement non-random**: 80 regions, about 39 of
+  them expected by chance at this threshold, so roughly half are real.
+  Examples are AKAP12 (15 blocks, 8 sign changes), SETD1A, ARID4A, Pan1,
+  Fun30 and Msh6.
+- **Periodic charge patterns**: 134 regions, 22 of them where the sequence
+  does not repeat.
+
 ## Low-complexity tracts are not cassettes
 
 The point of a cassette is a unit that motifs can repeat in, with the

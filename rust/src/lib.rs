@@ -5,6 +5,7 @@
 pub mod anchor;
 pub mod assign;
 pub mod cassettes;
+pub mod charge;
 pub mod cli;
 pub mod clusters;
 pub mod context;
