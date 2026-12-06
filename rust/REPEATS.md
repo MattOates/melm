@@ -232,28 +232,34 @@ alignment, families or subtypes. On the ELM proteins this removed 272 of
 cassettes. Of those, 82 have a motif periodic in the unit, and 62 of the 82
 also carry exceptions (degenerate, unit-variant or one-off motifs).
 
-## Minimal criterion: the cassette carries ELM motifs
+## Minimal criterion: an ELM class in phase with the unit
 
-Repeats are only of interest as carriers of motifs, so a cassette is
-reported only if at least one ELM class in it is either in phase with the
-unit (periodic, degenerate or unit variant) or has more sites than its
-expected matches explain (Poisson tail p < 0.05). Other repeats are listed
-in one line per protein and left out of families, subtypes and the
-schematic; `--all-repeats` keeps them. On the ELM proteins, 311 of the 358
-non-tract cassettes pass, in 237 proteins:
+Repeats are only of interest as carriers of motifs. A cassette is reported
+only if it has at least two complete units (residues in at least 70% of the
+columns) and at least one ELM class in phase with the unit (periodic,
+degenerate or unit variant). Other repeats are listed in one line per
+protein and left out of families, subtypes and the schematic;
+`--all-repeats` keeps them. A looser rule, "ELM sites beyond chance",
+let in spurious cassettes: a single match of a rare class is "beyond
+chance" on its own (Phactr1's residues 1-16, one full unit with five
+one-off rare-class matches).
 
-- **82 cassettes (66 proteins)** have a class in phase with the unit
-  ("motifs in the repeat unit");
-- **229** have ELM sites beyond chance that don't follow the unit (one-offs
-  or scattered sites).
+**Phase in short cassettes.** A Rayleigh test can't reach significance
+with 3-4 sites even when they share a column, so it missed Phactr1's RPEL
+motifs (3 of 3 units, column 10, R = 1.00, p = 0.1). Phase is now also
+tested exactly. Take the most units whose site falls in one window of the
+unit (±1 column, or the same column for periods under 10). Its p-value is
+the binomial tail of that count with window width/period per unit, times
+the number of windows. For the RPEL triple that's 38 × (3/38)³ = 0.019, so
+LIG_Actin_RPEL_3 is periodic. The smaller of the two p-values is used.
 
-Among the cassettes that pass, 4 proteins have interleaved families (titin,
-SRRM2, a *P. falciparum* protein Q8I492, NrCAM) and 11 cassettes have
-interleaved unit subtypes. Nsp1's N-terminal NxFG cassette (66-96) and
-Pan1's TQPVQP cassette now drop out. Nsp1's FxFG domain stays: CLV_PCSK_SKI1
-and LIG_Arc_Nlobe are periodic in it, but both are coincidental matches to
-`KPAF`. Its real ligand, karyopherins binding FG repeats, isn't an ELM
-class.
+On the ELM proteins this leaves **110 cassettes in 88 proteins**. The
+commonest periodic classes are LIG_SH3_3 (17 cassettes), DOC_WW_Pin1_4
+(14), LIG_FHA_2 (12), MOD_ProDKin_1 and LIG_WD40_WDR5_VDV_2 (11 each).
+Interleaved families remain in SRRM2 (A B A) and a *P. falciparum* protein
+(Q8I492, A B C D C A A). 10 cassettes have interleaved unit subtypes,
+including titin's PEVK cassettes, IWS1 and CCDC8. Nsp1's NxFG cassette,
+Pan1's TQPVQP cassette and Eps15R's two-unit DPF cassette drop out.
 
 ## Several cassettes in one protein: the architecture view
 

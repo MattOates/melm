@@ -96,6 +96,18 @@ impl Alignment {
             .copied()
     }
 
+    /// Units with a residue in at least 70% of the columns
+    pub fn full_units(&self) -> usize {
+        let mut filled = vec![0usize; self.units.len()];
+        for pl in self.places.iter().filter(|pl| !pl.inserted) {
+            filled[pl.unit] += 1;
+        }
+        filled
+            .iter()
+            .filter(|&&f| f as f64 >= 0.7 * self.period as f64)
+            .count()
+    }
+
     pub fn mean_information(&self) -> f64 {
         self.columns
             .iter()
@@ -509,8 +521,18 @@ pub fn motif_in_cassette(
     let per_unit = (1..=HARMONICS)
         .min_by(|&a, &b| at(&angles, a).1.partial_cmp(&at(&angles, b).1).unwrap())
         .unwrap();
-    let (phase_r, phase_p) = at(&angles, per_unit);
-    let phase_p = (phase_p * HARMONICS as f64).min(1.0);
+    let (mut phase_r, phase_p) = at(&angles, per_unit);
+    let mut phase_p = (phase_p * HARMONICS as f64).min(1.0);
+    let mut per_unit = per_unit;
+    // Short cassettes: Rayleigh can't reach significance with 3-4 sites
+    // even when they sit in the same column, so also test exactly how
+    // likely that many units are to put a site in the same column window
+    let exact = same_column_p(&places, alignment.period);
+    if exact < phase_p {
+        phase_p = exact;
+        per_unit = 1;
+        phase_r = at(&angles, 1).0;
+    }
     let (modulo_r, modulo_p) = at(&modulo, per_unit);
     let modulo_p = (modulo_p * HARMONICS as f64).min(1.0);
     let mut units: Vec<usize> = places.iter().map(|pl| pl.unit).collect();
@@ -584,6 +606,40 @@ pub fn motif_in_cassette(
         kind,
         missing_units,
     })
+}
+
+/// Chance that as many units as observed put a site within one column
+/// window (±1 column, or the same column for periods under 10), if each
+/// unit's site fell in a uniformly random column: the binomial tail at the
+/// best window, times the number of windows
+fn same_column_p(places: &[Place], period: usize) -> f64 {
+    let mut first: Vec<(usize, usize)> = Vec::new(); // (unit, column)
+    for pl in places {
+        if !first.iter().any(|f| f.0 == pl.unit) {
+            first.push((pl.unit, pl.column));
+        }
+    }
+    let k = first.len();
+    if k < 3 || period < 3 {
+        return 1.0;
+    }
+    let half = if period >= 10 { 1 } else { 0 };
+    let width = 2 * half + 1;
+    let within = |c: usize, centre: usize| {
+        let d = c.abs_diff(centre);
+        d.min(period - d) <= half
+    };
+    let m = (0..period)
+        .map(|centre| first.iter().filter(|f| within(f.1, centre)).count())
+        .max()
+        .unwrap_or(0);
+    let q = width as f64 / period as f64;
+    let choose =
+        |n: usize, r: usize| (0..r).fold(1.0, |acc, i| acc * (n - i) as f64 / (i + 1) as f64);
+    let tail: f64 = (m..=k)
+        .map(|j| choose(k, j) * q.powi(j as i32) * (1.0 - q).powi((k - j) as i32))
+        .sum();
+    (tail * period as f64).min(1.0)
 }
 
 /// Coiled-coil heptad check: for the best register, the hydrophobic
@@ -1467,5 +1523,21 @@ mod tests {
         let seq: String = (0..16).map(|_| mutate("YSPTSPS", &mut rng, 10)).collect();
         let a = align(seq.as_bytes(), 1, 7, &m, &s).unwrap();
         assert!(unit_types(&a, seq.as_bytes()).map_or(true, |t| t.p > 0.01));
+    }
+
+    #[test]
+    fn three_sites_in_one_column_are_in_phase() {
+        let at = |unit: usize, column: usize| Place {
+            unit,
+            column,
+            inserted: false,
+        };
+        // Phactr1's RPEL triple: column 10 of a 38 residue unit, 3 of 3 units
+        let p = same_column_p(&[at(0, 10), at(1, 10), at(2, 11)], 38);
+        assert!((p - 0.0187).abs() < 0.002, "{p}");
+        // Spread across the unit: no phase
+        assert_eq!(same_column_p(&[at(0, 2), at(1, 15), at(2, 30)], 38), 1.0);
+        // Too few sites to say
+        assert_eq!(same_column_p(&[at(0, 10), at(1, 10)], 38), 1.0);
     }
 }

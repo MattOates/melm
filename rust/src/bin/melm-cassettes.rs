@@ -669,8 +669,8 @@ fn analyse(
             c.composite = composite;
             c.types = types;
             let mut motifs = Vec::new();
-            // A cassette is of interest only if it carries ELM motifs: a
-            // class in phase with the unit, or more sites than chance gives
+            // A cassette is of interest only if it has at least two
+            // complete units and an ELM class in phase with the unit
             let mut elm_bearing = false;
             for (class, spans) in &site_spans {
                 let Some(m) = cassettes::motif_in_cassette(class, spans, &alignment) else {
@@ -689,11 +689,10 @@ fn analyse(
                     MotifKind::UnitSpecific => expected < 0.2 || surprising,
                     MotifKind::Scattered => surprising,
                 };
-                elm_bearing |= surprising
-                    || matches!(
-                        m.kind,
-                        MotifKind::Periodic | MotifKind::Degenerate | MotifKind::Variant
-                    );
+                elm_bearing |= matches!(
+                    m.kind,
+                    MotifKind::Periodic | MotifKind::Degenerate | MotifKind::Variant
+                );
                 if keep {
                     motifs.push((m, expected));
                 }
@@ -715,7 +714,7 @@ fn analyse(
             c.cartoon = cassettes::cartoon(&alignment, seq, &shown, 40);
             c.motifs = motifs;
             c.alignment = Some(alignment);
-            c.elm_bearing = elm_bearing;
+            c.elm_bearing = elm_bearing && c.alignment.as_ref().unwrap().full_units() >= 2;
         }
         if !c.elm_bearing && !o.all_repeats {
             report.without_elm.push((c.start, c.end, c.period));
@@ -1333,7 +1332,7 @@ fn render(r: &ProteinReport) -> String {
             .collect();
         let _ = writeln!(
             out,
-            "Repeats without ELM motifs (not reported; --all-repeats to show): {}",
+            "Repeats without an ELM class in phase with the unit (not reported; --all-repeats to show): {}",
             list.join(", ")
         );
     }
