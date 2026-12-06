@@ -138,16 +138,89 @@ Rayleigh test: concentrated phases mean the motif sits at a fixed place in
 the unit); spacing as a multiple of the period; occupancy per unit once
 units are cut; and co-clustering split by shared versus distinct sites.
 
+## Cassette and landing strip report (`melm-cassettes`)
+
+    ./target/release/melm-cassettes PROTEINS.fasta [--library LIB.json] [--disorder SCORES.tsv] \
+        [--tsv DIR] [--json DIR] [--include-ordered]
+    python3 dev/plot-cassette.py DIR/*.json --out PNG_DIR     # cartoons (needs matplotlib)
+
+Joins both analyses, per protein and per cassette:
+
+1. **Disorder first** (`src/disorder.rs`): FoldIndex (Prilusky et al. 2005;
+   2.785<H> - |<R>| - 1.151, Kyte-Doolittle hydropathy rescaled 0-1, window
+   51) or imported per-residue scores (`--disorder`: protein, position,
+   score 0-1, e.g. from AIUPred, metapredict or 1 - pLDDT/100). FoldIndex
+   misjudges uncharged low-complexity sequence, so a repeat counts as
+   **structured** (and is skipped) only if it is predicted ordered *and* its
+   windowed complexity is at least 0.66: on the test proteins folded repeat
+   domains (TPR, EH, lysozyme) were 0.70-0.72 and every disordered cassette
+   0.43-0.62. That threshold is a heuristic from a handful of proteins.
+2. **Coiled coils** (`cassettes::coiled_coils`): 35 residue windows scored
+   by the best heptad register's hydrophobic fraction at whichever of a and
+   d has less, above the window's overall fraction; threshold from block
+   shuffles (99.9th percentile, at least 0.25). Segments predicted ordered
+   with high complexity are labelled as possible folded-domain helices. For
+   each segment, modification (MOD_) sites are given their heptad position
+   (a/d core, e/g flanking salt bridges, b/c/f surface) and overlapping
+   motif clusters are listed, to explore phosphorylation-regulated coiled
+   coils. Found APC's N-terminal coiled coil (3-57), Eps15's (344-493),
+   part of Eps15R's and Nsp1's C-terminal one.
+3. **Cassettes** are cut into units by wraparound alignment against a
+   circular profile of the period (EDSSMat62, gap open 8, extend 1, profile
+   refined 4 times, rotated so units break at the most variable column).
+   Each ELM class with sites in the cassette is placed in the unit:
+   - **occupancy**: units carrying it;
+   - **phase coherence**: a Rayleigh test on site positions in the unit as
+     angles, at harmonics 1-3 (so two motifs per unit, as in Eps15's
+     `DPFxxSDPF`, are coherent at harmonic 2), Bonferroni corrected; from
+     the alignment and, for comparison, from position modulo the period
+     (which loses the phase once unit lengths vary);
+   - **spacing** in periods, and **conservation** of the covered columns
+     relative to the cassette;
+   - **kind**: periodic (coherent, at least half the units), degenerate
+     (coherent, 20-50%), unit variant (coherent, a small subset: a unit
+     subtype, like the CTD's lysine-containing distal heptads), unit-specific
+     (one or two units: one-offs) or scattered. Coherence also accepts very
+     tight phase (R ≥ 0.9, p ≤ 0.05), since short cassettes have little power.
+   A text cartoon shows consensus, conservation, occupancy, insertion hot
+   spots, a coverage track per motif class and the units laid out by
+   column; `dev/plot-cassette.py` draws the same as a figure.
+4. **Motif clusters** (block-shuffle p ≤ 0.05, in disordered or
+   low-complexity sequence or coiled coils) are related to cassettes: in a
+   cassette and in phase, in phase in some units or a unit variant, a
+   landing strip containing a cassette, partly in a cassette, or a landing
+   strip with no sequence repeat; with spacing in periods.
+5. **Co-clustering**: overlapping clusters of different classes, split into
+   the same sites (overlapping ELM patterns), partly the same, or
+   interleaved distinct sites (possibly several partners).
+
+TSV output (`--tsv`): `cassettes.tsv`, `cassette_motifs.tsv`, `clusters.tsv`,
+`coclusters.tsv`, `coiled_coils.tsv`; JSON (`--json`): one file per cassette
+with the aligned units and motif placements.
+
+Examples from the test proteins:
+
+- **RNA Pol II CTD** (1601-1960): 51 heptad units; SH3 and CK1 site patterns
+  periodic at 3 per unit (the SP/TP/SP of YSPTSPS); CDK SPK and SH3 class 1
+  sites a unit variant in 8-9 distal heptads.
+- **Nsp1 FxFG domain** (272-581): 17 units of 19; the KPAFSFGA core periodic
+  in 14, a KPxEK motif periodic in 11, SH3 sites in alternate units (a
+  higher-order repeat of two unit subtypes), TRAF6 sites as one-offs.
+- **Eps15 / Eps15R**: AP2 DPF landing strips (15 and 21 sites) each
+  containing a short cassette with two DPF per 11 residue unit.
+- **Pan1 TQPVQP cassette**: a near-perfect repeat with no ELM motif, a
+  candidate for an unannotated one.
+
 ## Next steps
 
-- **Join the two analyses** into one report per protein: phase coherence,
-  overlap, spacing against period and co-clustering, as above.
-- **Units and alignment for cassette regions:** wraparound dynamic
-  programming against a profile of the detected period, to cut regions into
-  units of varying length and align them.
-- **Classify ELM matches** against the unit alignment (periodic, degenerate,
-  unit-specific), with occupancy, spacing and significance under the
-  region's composition.
+- **A stronger disorder predictor** as default (or documented imports from
+  AIUPred/metapredict/AlphaFold), replacing the FoldIndex plus complexity
+  heuristic.
+- **Coiled coils**: a proper coiled-coil predictor (position-specific
+  scoring, as in COILS/MARCOIL) instead of the a/d hydrophobicity heuristic,
+  and statistics for whether modification sites prefer particular heptad
+  positions.
+- **Consensus motif discovery** in cassettes without ELM enrichment.
 - **Benchmark** on ELM proteins with several true positive instances of a
   class (154 proteins; excluding extracellular glycosylation sites), plus
   known repeat proteins.

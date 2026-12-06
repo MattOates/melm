@@ -1,0 +1,989 @@
+//! Cassettes: repeat regions cut into units and aligned, so ELM matches can
+//! be placed within the repeat unit.
+//!
+//! - **Wraparound alignment** (Fischetti et al. 1993, as used by RADAR):
+//!   the region is aligned with gaps against a circular profile of the
+//!   repeat's period; every time the alignment wraps from the last column
+//!   back to the first, a new unit starts, so units can vary in length. The
+//!   profile starts as the region folded at the period and is refined from
+//!   each alignment. It is then rotated so units break at the most variable
+//!   column, keeping the conserved core of the unit together.
+//! - **Motifs in the unit**: where each ELM class's sites fall (unit and
+//!   column), how many units carry them (occupancy), whether they sit at a
+//!   consistent position (phase coherence, a Rayleigh test on positions as
+//!   angles, from the alignment and from plain position modulo the period),
+//!   their spacing relative to the period, and whether they sit in conserved
+//!   or variable columns.
+//! - **Coiled-coil heptads**: hydrophobic a and d positions, with the heptad
+//!   position of any site reported.
+
+use crate::repeats::Matrix;
+use crate::stats::{global_composition, ALPHABET};
+use std::f64::consts::PI;
+
+fn index(residue: u8) -> Option<usize> {
+    ALPHABET
+        .iter()
+        .position(|&a| a == residue.to_ascii_uppercase())
+}
+
+#[derive(Debug, Clone)]
+pub struct AlignSettings {
+    pub gap_open: f64,
+    pub gap_extend: f64,
+    pub iterations: usize,
+    /// Pseudocounts (of the global background) added to each profile column
+    pub pseudocount: f64,
+}
+
+impl Default for AlignSettings {
+    fn default() -> AlignSettings {
+        AlignSettings {
+            gap_open: 8.0,
+            gap_extend: 1.0,
+            iterations: 4,
+            pseudocount: 1.0,
+        }
+    }
+}
+
+/// Where a residue of the region went: its unit, and the profile column it
+/// matched (or, if `inserted`, the column it was inserted after)
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Place {
+    pub unit: usize,
+    pub column: usize,
+    pub inserted: bool,
+}
+
+/// One repeat unit, 1-based inclusive protein coordinates
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Unit {
+    pub start: usize,
+    pub end: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct Column {
+    pub consensus: u8,
+    /// Fraction of units with a residue in this column
+    pub occupancy: f64,
+    /// Relative entropy (bits) of the column against the global background
+    pub information: f64,
+    /// Mean residues inserted after this column per unit
+    pub insertions: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct Alignment {
+    pub period: usize,
+    /// 1-based protein position of the region's first residue
+    pub offset: usize,
+    pub places: Vec<Place>,
+    pub units: Vec<Unit>,
+    pub columns: Vec<Column>,
+    pub score: f64,
+}
+
+impl Alignment {
+    /// Placement of a 1-based protein position, if it is in the region
+    pub fn place(&self, position: usize) -> Option<Place> {
+        position
+            .checked_sub(self.offset)
+            .and_then(|i| self.places.get(i))
+            .copied()
+    }
+
+    pub fn mean_information(&self) -> f64 {
+        self.columns
+            .iter()
+            .map(|c| c.information * c.occupancy)
+            .sum::<f64>()
+            / self.columns.len().max(1) as f64
+    }
+}
+
+type Profile = Vec<[f64; 20]>;
+
+/// Column scores: the expected substitution score of residue a against
+/// each column's distribution
+fn column_scores(profile: &Profile, matrix: &Matrix) -> Vec<[f64; 20]> {
+    profile
+        .iter()
+        .map(|f| std::array::from_fn(|a| (0..20).map(|b| f[b] * matrix.score(a, b)).sum()))
+        .collect()
+}
+
+const FROM_START: u8 = 0;
+const FROM_M: u8 = 1;
+const FROM_I: u8 = 2;
+const FROM_D: u8 = 3;
+
+/// One wraparound alignment of `residues` against `profile`
+fn wraparound(
+    residues: &[u8],
+    profile: &Profile,
+    matrix: &Matrix,
+    s: &AlignSettings,
+) -> (Vec<(usize, bool, bool)>, f64) {
+    let (n, p) = (residues.len(), profile.len());
+    let scores = column_scores(profile, matrix);
+    let ninf = f64::NEG_INFINITY;
+    let (mut m, mut ins, mut del) = (vec![ninf; n * p], vec![ninf; n * p], vec![ninf; n * p]);
+    let (mut tm, mut ti, mut td) = (vec![0u8; n * p], vec![0u8; n * p], vec![0u8; n * p]);
+    let at = |i: usize, c: usize| i * p + c;
+    let prev = |c: usize| (c + p - 1) % p;
+    for i in 0..n {
+        let r = index(residues[i]);
+        for c in 0..p {
+            let sub = r.map_or(0.0, |a| scores[c][a]);
+            if i == 0 {
+                m[at(i, c)] = sub;
+                tm[at(i, c)] = FROM_START;
+                ins[at(i, c)] = -s.gap_open;
+                ti[at(i, c)] = FROM_START;
+            } else {
+                let pc = prev(c);
+                let options = [
+                    (m[at(i - 1, pc)], FROM_M),
+                    (ins[at(i - 1, pc)], FROM_I),
+                    (del[at(i - 1, pc)], FROM_D),
+                ];
+                let (best, from) =
+                    options
+                        .iter()
+                        .fold((ninf, FROM_M), |b, o| if o.0 > b.0 { *o } else { b });
+                m[at(i, c)] = best + sub;
+                tm[at(i, c)] = from;
+                let (open, extend) = (
+                    m[at(i - 1, c)] - s.gap_open,
+                    ins[at(i - 1, c)] - s.gap_extend,
+                );
+                ins[at(i, c)] = open.max(extend);
+                ti[at(i, c)] = if open >= extend { FROM_M } else { FROM_I };
+            }
+        }
+        // Deletions within a row go round the circle: two passes suffice
+        for c in 0..p {
+            del[at(i, c)] = m[at(i, prev(c))] - s.gap_open;
+            td[at(i, c)] = FROM_M;
+        }
+        for _ in 0..2 {
+            for c in 0..p {
+                let extend = del[at(i, prev(c))] - s.gap_extend;
+                if extend > del[at(i, c)] {
+                    del[at(i, c)] = extend;
+                    td[at(i, c)] = FROM_D;
+                }
+            }
+        }
+    }
+    // Best end in M or I on the last row
+    let (mut state, mut c, mut best) = (FROM_M, 0, ninf);
+    for col in 0..p {
+        if m[at(n - 1, col)] > best {
+            (state, c, best) = (FROM_M, col, m[at(n - 1, col)]);
+        }
+        if ins[at(n - 1, col)] > best {
+            (state, c, best) = (FROM_I, col, ins[at(n - 1, col)]);
+        }
+    }
+    // Trace back: for each residue, (column, inserted, starts a new unit)
+    let mut path = vec![(0usize, false, false); n];
+    let mut i = n - 1;
+    let mut wrapped_next = false; // a wrap was crossed after residue i (seen going backwards)
+    loop {
+        match state {
+            FROM_M => {
+                path[i] = (c, false, false);
+                let from = tm[at(i, c)];
+                if from == FROM_START || i == 0 {
+                    break;
+                }
+                if c == 0 {
+                    path[i].2 = true; // entered column 0 from column p-1: new unit
+                }
+                i -= 1;
+                c = prev(c);
+                state = from;
+            }
+            FROM_I => {
+                path[i] = (c, true, false);
+                let from = ti[at(i, c)];
+                if from == FROM_START || i == 0 {
+                    break;
+                }
+                i -= 1;
+                state = from;
+            }
+            _ => {
+                // Deletion of column c after residue i: moving back a column
+                let from = td[at(i, c)];
+                if c == 0 {
+                    wrapped_next = true;
+                }
+                c = prev(c);
+                state = from;
+                if state == FROM_M && wrapped_next {
+                    // The wrap happened inside a deletion run: the next
+                    // matched residue (i+1) starts a unit
+                    if i + 1 < n {
+                        path[i + 1].2 = true;
+                    }
+                    wrapped_next = false;
+                }
+            }
+        }
+    }
+    (path, best)
+}
+
+fn profile_from(
+    residues: &[u8],
+    path: &[(usize, bool, bool)],
+    period: usize,
+    pseudocount: f64,
+) -> Profile {
+    let bg = global_composition();
+    let mut counts = vec![[0.0; 20]; period];
+    for (r, &(c, inserted, _)) in residues.iter().zip(path) {
+        if let (false, Some(a)) = (inserted, index(*r)) {
+            counts[c][a] += 1.0;
+        }
+    }
+    counts
+        .into_iter()
+        .map(|col| {
+            let total: f64 = col.iter().sum::<f64>() + pseudocount;
+            std::array::from_fn(|a| (col[a] + pseudocount * bg[a]) / total)
+        })
+        .collect()
+}
+
+/// Cut `residues` (the region starting at 1-based protein position
+/// `offset`) into units of about `period` and align them
+pub fn align(
+    residues: &[u8],
+    offset: usize,
+    period: usize,
+    matrix: &Matrix,
+    settings: &AlignSettings,
+) -> Option<Alignment> {
+    if period < 2 || 2 * residues.len() < 3 * period {
+        return None;
+    }
+    // Start from the region folded at the period, then refine
+    let mut path: Vec<(usize, bool, bool)> = (0..residues.len())
+        .map(|i| (i % period, false, i > 0 && i % period == 0))
+        .collect();
+    for _ in 0..settings.iterations {
+        let profile = profile_from(residues, &path, period, settings.pseudocount);
+        path = wraparound(residues, &profile, matrix, settings).0;
+    }
+    // Rotate so units break after the most variable column, then realign
+    let stats = column_stats(residues, &path, period);
+    let break_after = (0..period)
+        .min_by(|&a, &b| {
+            let v =
+                |c: usize| stats.0[c].information * stats.0[c].occupancy - stats.0[c].insertions;
+            v(a).partial_cmp(&v(b)).unwrap()
+        })
+        .unwrap();
+    let shift = (break_after + 1) % period;
+    let rotated: Vec<(usize, bool, bool)> = path
+        .iter()
+        .map(|&(c, ins, _)| ((c + period - shift) % period, ins, false))
+        .collect();
+    let profile = profile_from(residues, &rotated, period, settings.pseudocount);
+    let (path, score) = wraparound(residues, &profile, matrix, settings);
+
+    // Units from the wraps
+    let mut places = Vec::with_capacity(residues.len());
+    let mut unit = 0;
+    for (k, &(column, inserted, new_unit)) in path.iter().enumerate() {
+        if new_unit && k > 0 {
+            unit += 1;
+        }
+        places.push(Place {
+            unit,
+            column,
+            inserted,
+        });
+    }
+    let mut units = vec![
+        Unit {
+            start: usize::MAX,
+            end: 0
+        };
+        unit + 1
+    ];
+    for (k, pl) in places.iter().enumerate() {
+        let pos = offset + k;
+        units[pl.unit].start = units[pl.unit].start.min(pos);
+        units[pl.unit].end = units[pl.unit].end.max(pos);
+    }
+    let (columns, _) = column_stats(residues, &path, period);
+    let mut aligned = Alignment {
+        period,
+        offset,
+        places,
+        units,
+        columns,
+        score,
+    };
+    // Occupancy and insertions are per unit
+    let n_units = aligned.units.len() as f64;
+    let mut matched = vec![0.0; period];
+    let mut inserted = vec![0.0; period];
+    for pl in &aligned.places {
+        if pl.inserted {
+            inserted[pl.column] += 1.0;
+        } else {
+            matched[pl.column] += 1.0;
+        }
+    }
+    for (c, col) in aligned.columns.iter_mut().enumerate() {
+        col.occupancy = (matched[c] / n_units).min(1.0);
+        col.insertions = inserted[c] / n_units;
+    }
+    Some(aligned)
+}
+
+/// Per-column consensus and information (and a count of units seen)
+fn column_stats(
+    residues: &[u8],
+    path: &[(usize, bool, bool)],
+    period: usize,
+) -> (Vec<Column>, usize) {
+    let bg = global_composition();
+    let mut counts = vec![[0.0f64; 20]; period];
+    let mut inserted = vec![0.0; period];
+    let units = 1 + path.iter().skip(1).filter(|p| p.2).count();
+    for (r, &(c, ins, _)) in residues.iter().zip(path) {
+        if ins {
+            inserted[c] += 1.0;
+        } else if let Some(a) = index(*r) {
+            counts[c][a] += 1.0;
+        }
+    }
+    let columns = (0..period)
+        .map(|c| {
+            let total: f64 = counts[c].iter().sum();
+            let consensus = (0..20)
+                .max_by(|&a, &b| counts[c][a].partial_cmp(&counts[c][b]).unwrap())
+                .map_or(b'X', |a| ALPHABET[a]);
+            let information = if total == 0.0 {
+                0.0
+            } else {
+                (0..20)
+                    .filter(|&a| counts[c][a] > 0.0)
+                    .map(|a| {
+                        let f = counts[c][a] / total;
+                        f * (f / bg[a]).log2()
+                    })
+                    .sum()
+            };
+            Column {
+                consensus,
+                occupancy: total / units as f64,
+                information,
+                insertions: inserted[c] / units as f64,
+            }
+        })
+        .collect();
+    (columns, units)
+}
+
+/// Mean resultant length and Rayleigh test p-value (Zar's approximation)
+/// for angles in radians
+pub fn rayleigh(angles: &[f64]) -> (f64, f64) {
+    let n = angles.len() as f64;
+    if n < 2.0 {
+        return (f64::NAN, 1.0);
+    }
+    let (c, s) = angles
+        .iter()
+        .fold((0.0, 0.0), |(c, s), a| (c + a.cos(), s + a.sin()));
+    let r = (c * c + s * s).sqrt();
+    let p = ((1.0 + 4.0 * n + 4.0 * (n * n - r * r)).sqrt() - (1.0 + 2.0 * n)).exp();
+    (r / n, p.clamp(0.0, 1.0))
+}
+
+/// How one ELM class sits in a cassette
+#[derive(Debug, Clone)]
+pub struct MotifInCassette {
+    pub class: String,
+    /// Site starts (1-based) inside the cassette
+    pub sites: Vec<usize>,
+    /// Site spans (1-based inclusive) inside the cassette
+    pub spans: Vec<(usize, usize)>,
+    pub units_with: usize,
+    pub occupancy: f64,
+    /// Mean resultant length and Rayleigh p of site positions in the unit, from the alignment
+    pub phase_r: f64,
+    pub phase_p: f64,
+    /// The same from position modulo the period (no alignment)
+    pub modulo_r: f64,
+    pub modulo_p: f64,
+    /// Column (in the aligned unit) where sites most often start
+    pub column: usize,
+    /// Sites per unit implied by the phase test: phase coherence is tested
+    /// at harmonics 1-3, so a motif twice per unit (at columns c and c+p/2)
+    /// is coherent at harmonic 2
+    pub per_unit: usize,
+    /// Mean spacing between consecutive sites, and as a multiple of the period
+    pub mean_spacing: f64,
+    pub spacing_periods: f64,
+    /// Mean information of the columns the sites cover, relative to the cassette's mean
+    pub relative_conservation: f64,
+    pub kind: MotifKind,
+    /// Units without the motif (for periodic and degenerate ones)
+    pub missing_units: Vec<usize>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum MotifKind {
+    /// In most units, at a consistent position: part of the repeated unit
+    Periodic,
+    /// At a consistent position but in only some units: eroded copies
+    Degenerate,
+    /// At a consistent position in a small subset of units: a unit subtype
+    /// (such as the lysine-containing distal heptads of the RNA polymerase
+    /// II CTD)
+    Variant,
+    /// In one or two units only: a one-off in the cassette
+    UnitSpecific,
+    /// Several units, no consistent position
+    Scattered,
+}
+
+impl MotifKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            MotifKind::Periodic => "periodic",
+            MotifKind::Degenerate => "degenerate",
+            MotifKind::Variant => "unit variant",
+            MotifKind::UnitSpecific => "unit-specific",
+            MotifKind::Scattered => "scattered",
+        }
+    }
+}
+
+/// Place one class's sites (1-based inclusive spans) in the cassette
+pub fn motif_in_cassette(
+    class: &str,
+    spans: &[(usize, usize)],
+    alignment: &Alignment,
+) -> Option<MotifInCassette> {
+    let first = alignment.units.first()?.start;
+    let last = alignment.units.last()?.end;
+    let inside: Vec<(usize, usize)> = spans
+        .iter()
+        .copied()
+        .filter(|&(s, _)| s >= first && s <= last)
+        .collect();
+    if inside.is_empty() {
+        return None;
+    }
+    let p = alignment.period as f64;
+    let places: Vec<Place> = inside
+        .iter()
+        .filter_map(|&(s, _)| alignment.place(s))
+        .collect();
+    let angles: Vec<f64> = places
+        .iter()
+        .map(|pl| 2.0 * PI * (pl.column as f64 + if pl.inserted { 0.5 } else { 0.0 }) / p)
+        .collect();
+    let modulo: Vec<f64> = inside
+        .iter()
+        .map(|&(s, _)| 2.0 * PI * ((s - first) % alignment.period) as f64 / p)
+        .collect();
+    // Test harmonics 1-3 (motifs 1-3 times per unit), Bonferroni corrected
+    const HARMONICS: usize = 3;
+    let at = |angles: &[f64], k: usize| {
+        rayleigh(&angles.iter().map(|a| a * k as f64).collect::<Vec<_>>())
+    };
+    let per_unit = (1..=HARMONICS)
+        .min_by(|&a, &b| at(&angles, a).1.partial_cmp(&at(&angles, b).1).unwrap())
+        .unwrap();
+    let (phase_r, phase_p) = at(&angles, per_unit);
+    let phase_p = (phase_p * HARMONICS as f64).min(1.0);
+    let (modulo_r, modulo_p) = at(&modulo, per_unit);
+    let modulo_p = (modulo_p * HARMONICS as f64).min(1.0);
+    let mut units: Vec<usize> = places.iter().map(|pl| pl.unit).collect();
+    units.sort_unstable();
+    units.dedup();
+    let n_units = alignment.units.len();
+    let occupancy = units.len() as f64 / n_units as f64;
+    let mut column_counts = vec![0usize; alignment.period];
+    places.iter().for_each(|pl| column_counts[pl.column] += 1);
+    let column = (0..alignment.period)
+        .max_by_key(|&c| column_counts[c])
+        .unwrap_or(0);
+    let gaps: Vec<f64> = inside
+        .windows(2)
+        .map(|w| (w[1].0 - w[0].0) as f64)
+        .collect();
+    let mean_spacing = if gaps.is_empty() {
+        f64::NAN
+    } else {
+        gaps.iter().sum::<f64>() / gaps.len() as f64
+    };
+    // Conservation of the columns the sites cover
+    let mut covered = Vec::new();
+    for &(s, e) in &inside {
+        for pos in s..=e {
+            if let Some(pl) = alignment.place(pos) {
+                covered.push(if pl.inserted {
+                    0.0
+                } else {
+                    alignment.columns[pl.column].information
+                });
+            }
+        }
+    }
+    let mean_cov = covered.iter().sum::<f64>() / covered.len().max(1) as f64;
+    let relative_conservation = mean_cov / alignment.mean_information().max(1e-9);
+    // Coherent: significant, or (for short cassettes with few sites, where
+    // the test has little power) very tightly phased and nominally significant
+    let coherent = inside.len() >= 3 && (phase_p <= 0.01 || (phase_r >= 0.9 && phase_p <= 0.05));
+    let kind = if coherent && occupancy >= 0.5 {
+        MotifKind::Periodic
+    } else if coherent && occupancy >= 0.2 {
+        MotifKind::Degenerate
+    } else if coherent && units.len() >= 3 {
+        MotifKind::Variant
+    } else if units.len() <= 2 && n_units >= 4 {
+        MotifKind::UnitSpecific
+    } else {
+        MotifKind::Scattered
+    };
+    let missing_units = if matches!(kind, MotifKind::Periodic | MotifKind::Degenerate) {
+        (0..n_units).filter(|u| !units.contains(u)).collect()
+    } else {
+        Vec::new()
+    };
+    Some(MotifInCassette {
+        class: class.to_string(),
+        sites: inside.iter().map(|s| s.0).collect(),
+        spans: inside,
+        units_with: units.len(),
+        occupancy,
+        phase_r,
+        phase_p,
+        modulo_r,
+        modulo_p,
+        column,
+        per_unit,
+        mean_spacing,
+        spacing_periods: mean_spacing / p,
+        relative_conservation,
+        kind,
+        missing_units,
+    })
+}
+
+/// Coiled-coil heptad check: for the best register, the hydrophobic
+/// fraction at whichever of the a and d positions has less of it, above the
+/// region's overall hydrophobic fraction. Returns (score, register);
+/// `heptad_position` names positions a-g for that register.
+pub fn heptad_score(residues: &[u8]) -> (f64, usize) {
+    let hydrophobic = |r: u8| {
+        matches!(
+            r.to_ascii_uppercase(),
+            b'L' | b'I' | b'V' | b'M' | b'F' | b'Y'
+        )
+    };
+    let overall =
+        residues.iter().filter(|&&r| hydrophobic(r)).count() as f64 / residues.len().max(1) as f64;
+    (0..7)
+        .map(|register| {
+            let frac = |phase: usize| {
+                let picked: Vec<u8> = residues
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| (i + 7 - register) % 7 == phase)
+                    .map(|(_, &r)| r)
+                    .collect();
+                picked.iter().filter(|&&r| hydrophobic(r)).count() as f64
+                    / picked.len().max(1) as f64
+            };
+            // Both a and d must be hydrophobic: take the weaker of the two
+            (frac(0).min(frac(3)) - overall, register)
+        })
+        .max_by(|a, b| a.0.partial_cmp(&b.0).unwrap())
+        .unwrap_or((0.0, 0))
+}
+
+/// A stretch with coiled-coil-like heptads, 1-based inclusive
+#[derive(Debug, Clone, PartialEq)]
+pub struct CoiledCoil {
+    pub start: usize,
+    pub end: usize,
+    pub score: f64,
+    /// Register for `heptad_position`, relative to `start`
+    pub register: usize,
+}
+
+/// Heptad score of every window of `window` residues (by start position)
+pub fn heptad_windows(sequence: &[u8], window: usize) -> Vec<f64> {
+    if sequence.len() < window {
+        return Vec::new();
+    }
+    (0..=sequence.len() - window)
+        .map(|i| heptad_score(&sequence[i..i + window]).0)
+        .collect()
+}
+
+/// Coiled-coil-like segments: residues covered by windows whose heptad
+/// score reaches `threshold`, merged, at least `min_length` long
+pub fn coiled_coils(
+    sequence: &[u8],
+    window: usize,
+    threshold: f64,
+    min_length: usize,
+) -> Vec<CoiledCoil> {
+    let scores = heptad_windows(sequence, window);
+    let mut covered = vec![false; sequence.len()];
+    for (i, &s) in scores.iter().enumerate() {
+        if s >= threshold {
+            covered[i..i + window].iter_mut().for_each(|c| *c = true);
+        }
+    }
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < covered.len() {
+        if !covered[i] {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < covered.len() && covered[i] {
+            i += 1;
+        }
+        if i - start >= min_length {
+            let (score, register) = heptad_score(&sequence[start..i]);
+            out.push(CoiledCoil {
+                start: start + 1,
+                end: i,
+                score,
+                register,
+            });
+        }
+    }
+    out
+}
+
+/// Heptad position (a-g) of offset `i` into a region with `register`
+pub fn heptad_position(i: usize, register: usize) -> char {
+    b"abcdefg"[(i + 7 - register) % 7] as char
+}
+
+/// A text cartoon of the aligned cassette: consensus, conservation,
+/// occupancy and insertion hot spots per column, a track for each motif
+/// class (how many units have the motif covering each column), and the
+/// units themselves laid out by column.
+pub fn cartoon(
+    alignment: &Alignment,
+    sequence: &[u8],
+    motifs: &[MotifInCassette],
+    max_units: usize,
+) -> String {
+    let bars = ['·', '▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+    let level = |x: f64, max: f64| bars[((x / max).clamp(0.0, 1.0) * 8.0).round() as usize];
+    let p = alignment.period;
+    let mut out = String::new();
+    let label = |s: &str| format!("{s:>26} ");
+    // Ruler
+    let ruler: String = (0..p)
+        .map(|c| {
+            if c % 10 == 0 {
+                '|'
+            } else if c % 5 == 0 {
+                '+'
+            } else {
+                ' '
+            }
+        })
+        .collect();
+    out += &format!("{}{}\n", label("column"), ruler);
+    let consensus: String = alignment
+        .columns
+        .iter()
+        .map(|c| {
+            if c.information >= 1.0 {
+                c.consensus as char
+            } else {
+                (c.consensus as char).to_ascii_lowercase()
+            }
+        })
+        .collect();
+    out += &format!("{}{}\n", label("consensus"), consensus);
+    let max_info = alignment
+        .columns
+        .iter()
+        .map(|c| c.information)
+        .fold(0.5, f64::max);
+    out += &format!(
+        "{}{}\n",
+        label("conservation (bits)"),
+        alignment
+            .columns
+            .iter()
+            .map(|c| level(c.information, max_info))
+            .collect::<String>()
+    );
+    out += &format!(
+        "{}{}\n",
+        label("occupancy"),
+        alignment
+            .columns
+            .iter()
+            .map(|c| level(c.occupancy, 1.0))
+            .collect::<String>()
+    );
+    out += &format!(
+        "{}{}\n",
+        label("insertions after"),
+        alignment
+            .columns
+            .iter()
+            .map(|c| if c.insertions >= 1.0 {
+                '^'
+            } else if c.insertions >= 0.3 {
+                '\''
+            } else {
+                ' '
+            })
+            .collect::<String>()
+    );
+    // Motif tracks: units with the motif covering each column
+    let n_units = alignment.units.len() as f64;
+    for m in motifs {
+        let mut coverage = vec![std::collections::HashSet::new(); p];
+        for &(s, e) in &m.spans {
+            for pos in s..=e {
+                if let Some(pl) = alignment.place(pos) {
+                    if !pl.inserted {
+                        coverage[pl.column].insert(pl.unit);
+                    }
+                }
+            }
+        }
+        let track: String = coverage
+            .iter()
+            .map(|u| {
+                if u.is_empty() {
+                    ' '
+                } else {
+                    level(u.len() as f64, n_units)
+                }
+            })
+            .collect();
+        let name: String = m.class.chars().take(26).collect();
+        let per_unit = if m.per_unit > 1
+            && matches!(
+                m.kind,
+                MotifKind::Periodic | MotifKind::Degenerate | MotifKind::Variant
+            ) {
+            format!(", {} per unit", m.per_unit)
+        } else {
+            String::new()
+        };
+        out += &format!(
+            "{}{}  {} {}/{} units{}\n",
+            label(&name),
+            track,
+            m.kind.label(),
+            m.units_with,
+            alignment.units.len(),
+            per_unit
+        );
+    }
+    // Units by column (insertions shown as the count of extra residues)
+    out += &format!("{}\n", label("units"));
+    for (u, unit) in alignment.units.iter().enumerate().take(max_units) {
+        let mut row = vec!['-'; p];
+        let mut extra = 0;
+        for pos in unit.start..=unit.end {
+            let pl = alignment.place(pos).unwrap();
+            if pl.inserted {
+                extra += 1;
+            } else {
+                row[pl.column] = sequence[pos - 1] as char;
+            }
+        }
+        let tags: Vec<&str> = motifs
+            .iter()
+            .filter(|m| {
+                m.spans
+                    .iter()
+                    .any(|&(s, _)| alignment.place(s).is_some_and(|pl| pl.unit == u))
+            })
+            .map(|m| m.class.as_str())
+            .collect();
+        out += &format!(
+            "{}{}{}{}\n",
+            label(&format!("{}-{}", unit.start, unit.end)),
+            row.into_iter().collect::<String>(),
+            if extra > 0 {
+                format!(" +{extra}")
+            } else {
+                String::new()
+            },
+            if tags.is_empty() {
+                String::new()
+            } else {
+                format!("  [{}]", tags.join(", "))
+            }
+        );
+    }
+    if alignment.units.len() > max_units {
+        out += &format!(
+            "{}... {} more units\n",
+            label(""),
+            alignment.units.len() - max_units
+        );
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::stats::Rng;
+
+    fn random(rng: &mut Rng, n: usize) -> Vec<u8> {
+        (0..n).map(|_| ALPHABET[rng.below(20)]).collect()
+    }
+
+    #[test]
+    fn cuts_exact_repeats_into_units() {
+        let region = b"YSPTSPS".repeat(10);
+        let a = align(
+            &region,
+            101,
+            7,
+            &Matrix::edssmat62(),
+            &AlignSettings::default(),
+        )
+        .unwrap();
+        assert!((9..=11).contains(&a.units.len()), "{:?}", a.units);
+        // Every unit (bar possibly the ends) is 7 residues
+        assert!(
+            a.units[1..a.units.len() - 1]
+                .iter()
+                .all(|u| u.end - u.start + 1 == 7),
+            "{:?}",
+            a.units
+        );
+        assert!(a.columns.iter().all(|c| c.information > 1.0));
+    }
+
+    #[test]
+    fn units_of_varying_length_and_a_periodic_motif() {
+        // A conserved DPF core with spacers of 3-6 residues
+        let mut rng = Rng::new(4);
+        let mut region = Vec::new();
+        let mut starts = Vec::new();
+        for _ in 0..12 {
+            starts.push(201 + region.len() + 2);
+            region.extend(b"GSDPFAK");
+            let spacer = 3 + rng.below(4);
+            region.extend(random(&mut rng, spacer));
+        }
+        let a = align(
+            &region,
+            201,
+            11,
+            &Matrix::edssmat62(),
+            &AlignSettings::default(),
+        )
+        .unwrap();
+        assert!(
+            (11..=13).contains(&a.units.len()),
+            "{} units",
+            a.units.len()
+        );
+        let spans: Vec<(usize, usize)> = starts.iter().map(|&s| (s, s + 2)).collect();
+        let m = motif_in_cassette("LIG_AP2alpha_2", &spans, &a).unwrap();
+        assert_eq!(m.kind, MotifKind::Periodic, "{m:?}");
+        assert!(m.phase_p < 1e-4 && m.occupancy > 0.8, "{m:?}");
+        // Plain modulo misses the phase once unit lengths vary
+        assert!(m.modulo_r < m.phase_r, "{m:?}");
+        assert_eq!(m.per_unit, 1);
+        assert!(m.relative_conservation > 1.0, "{m:?}");
+    }
+
+    #[test]
+    fn two_motifs_per_unit_are_periodic_at_the_second_harmonic() {
+        // As in Eps15: two DPF motifs in each 11 residue unit
+        let region = b"DPFVGSDPFKD".repeat(6);
+        let a = align(
+            &region,
+            1,
+            11,
+            &Matrix::edssmat62(),
+            &AlignSettings::default(),
+        )
+        .unwrap();
+        let spans: Vec<(usize, usize)> = (0..6)
+            .flat_map(|u| [(1 + 11 * u, 3 + 11 * u), (7 + 11 * u, 9 + 11 * u)])
+            .collect();
+        let m = motif_in_cassette("LIG_AP2alpha_2", &spans, &a).unwrap();
+        assert_eq!(m.per_unit, 2, "{m:?}");
+        assert_eq!(m.kind, MotifKind::Periodic, "{m:?}");
+    }
+
+    #[test]
+    fn a_one_off_motif_in_a_repeat() {
+        let mut region = b"PTQPVQS".repeat(8);
+        region[30..33].copy_from_slice(b"LIG");
+        let a = align(
+            &region,
+            1,
+            7,
+            &Matrix::edssmat62(),
+            &AlignSettings::default(),
+        )
+        .unwrap();
+        let m = motif_in_cassette("X", &[(31, 33)], &a).unwrap();
+        assert_eq!(m.kind, MotifKind::UnitSpecific);
+    }
+
+    #[test]
+    fn rayleigh_concentrated_vs_uniform() {
+        let (r, p) = rayleigh(&[0.1, 0.12, 0.09, 0.11, 0.1]);
+        assert!(r > 0.99 && p < 0.01);
+        let uniform: Vec<f64> = (0..8).map(|k| 2.0 * PI * k as f64 / 8.0).collect();
+        let (r, p) = rayleigh(&uniform);
+        assert!(r < 1e-9 && p > 0.9);
+    }
+
+    #[test]
+    fn heptads() {
+        // GCN4 leucine zipper
+        let (score, register) = heptad_score(b"RMKQLEDKVEELLSKNYHLENEVARLKKLVGER");
+        assert!(score > 0.3, "{score}");
+        // V at a and L at d in "KVEELLS"... check a residue lands on a or d
+        assert!(
+            matches!(heptad_position(4, register), 'a' | 'd'),
+            "{}",
+            heptad_position(4, register)
+        );
+        let (score, _) = heptad_score(b"SPTSPSYSPTSPSYSPTSPSYSPTSPSY");
+        assert!(score < 0.2, "{score}");
+    }
+
+    #[test]
+    fn finds_a_coiled_coil_segment() {
+        let mut rng = Rng::new(11);
+        let mut seq = random(&mut rng, 80);
+        let zipper = b"RMKQLEDKVEELLSKNYHLENEVARLKKLVGER";
+        seq.extend(zipper);
+        seq.extend(random(&mut rng, 80));
+        let found = coiled_coils(&seq, 28, 0.3, 21);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].start <= 85 && found[0].end >= 105, "{found:?}");
+    }
+}

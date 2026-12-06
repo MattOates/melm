@@ -12,6 +12,7 @@ dev/compare-perl-rust.sh
 dev/exercise-melm.sh
 dev/lib/MelmRuntimeTrace.pm
 dev/mock-elm-site.pl
+dev/plot-cassette.py
 dev/release-notes.sh
 ignore.txt
 lib/ELM.pm

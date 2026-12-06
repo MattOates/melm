@@ -1,0 +1,1008 @@
+//! Prototype: cassettes and landing strips, per protein and per cassette.
+//!
+//!   melm-cassettes PROTEINS.fasta [--library LIB.json] [--disorder SCORES.tsv]
+//!                  [--shuffles N] [--threshold Z] [--tsv DIR] [--json DIR]
+//!                  [--include-ordered]
+//!
+//! For each protein:
+//! 1. Disorder per residue: FoldIndex, or imported scores (--disorder, a TSV
+//!    of protein, 1-based position, score 0-1; at least 0.5 = disordered).
+//! 2. Repeat regions from the composition-corrected periodogram (EDSSMat62),
+//!    thresholded from block shuffles of the input (or --threshold).
+//! 3. Each region is classed as coiled-coil-like (hydrophobic heptad a/d
+//!    positions), a disordered cassette, or structured (skipped unless
+//!    --include-ordered). Cassettes are cut into units by wraparound
+//!    alignment, and each ELM class with sites in them is placed in the unit:
+//!    periodic, degenerate, unit-specific or scattered, with occupancy, phase
+//!    coherence (alignment and modulo), spacing and conservation, plus a text
+//!    cartoon of the aligned units. Coiled coils report the heptad position
+//!    of modification (MOD_) sites.
+//! 4. Clusters of one ELM class (landing strips), calibrated on block
+//!    shuffles, related to the cassettes (inside one and in phase, a strip
+//!    with no sequence repeat, or partly inside), with spacing against the
+//!    period, and co-clustering of classes split into shared versus distinct
+//!    sites.
+
+use melm::assign::{Assigner, Filters, Regions};
+use melm::cassettes::{self, AlignSettings, MotifInCassette, MotifKind};
+use melm::clusters::{best_cluster, sites, Cluster, Site};
+use melm::library::{default_library_path, Library};
+use melm::repeats::{self, block_shuffle, periodogram, Matrix, Settings};
+use melm::stats::{self, PatternModel, Rng};
+use melm::{disorder, fasta};
+use std::collections::HashMap;
+use std::fmt::Write as _;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
+
+const TOLERANCE: f64 = 0.15;
+const HARMONIC_RATIO: f32 = 0.8;
+const MIN_Z: f32 = 4.0;
+const BLOCK: usize = 40;
+const MAX_SPAN: usize = 1500;
+const MIN_CLUSTER_SITES: usize = 3;
+const CLUSTER_P: f64 = 0.05;
+const CLUSTER_SCORE: f64 = 2.0;
+const COILED_COIL: f64 = 0.25;
+const DISORDERED: f64 = 0.5;
+/// Folded repeat domains have windowed complexity of about 0.7 or more;
+/// below this a region counts as disordered whatever FoldIndex says (a
+/// heuristic: FoldIndex misjudges uncharged low-complexity sequence)
+const FOLDED_COMPLEXITY: f64 = 0.66;
+const HEPTAD_WINDOW: usize = 35;
+const MIN_COILED_COIL: usize = 21;
+
+struct Options {
+    library: std::path::PathBuf,
+    disorder: Option<String>,
+    shuffles: u32,
+    threshold: Option<f32>,
+    tsv: Option<String>,
+    json: Option<String>,
+    include_ordered: bool,
+    input: String,
+}
+
+fn parse_args() -> Options {
+    let args: Vec<String> = std::env::args().collect();
+    let mut o = Options {
+        library: default_library_path(),
+        disorder: None,
+        shuffles: 49,
+        threshold: None,
+        tsv: None,
+        json: None,
+        include_ordered: false,
+        input: String::new(),
+    };
+    let mut i = 1;
+    while i < args.len() {
+        let value = |i: usize| args.get(i + 1).cloned().unwrap_or_default();
+        match args[i].as_str() {
+            "--library" => {
+                o.library = value(i).into();
+                i += 1;
+            }
+            "--disorder" => {
+                o.disorder = Some(value(i));
+                i += 1;
+            }
+            "--shuffles" => {
+                o.shuffles = value(i).parse().expect("--shuffles N");
+                i += 1;
+            }
+            "--threshold" => {
+                o.threshold = Some(value(i).parse().expect("--threshold Z"));
+                i += 1;
+            }
+            "--tsv" => {
+                o.tsv = Some(value(i));
+                i += 1;
+            }
+            "--json" => {
+                o.json = Some(value(i));
+                i += 1;
+            }
+            "--include-ordered" => o.include_ordered = true,
+            other => o.input = other.to_string(),
+        }
+        i += 1;
+    }
+    if o.input.is_empty() {
+        eprintln!("usage: melm-cassettes PROTEINS.fasta [--library FILE] [--disorder SCORES.tsv] [--shuffles N] [--threshold Z] [--tsv DIR] [--json DIR] [--include-ordered]");
+        std::process::exit(2);
+    }
+    o
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum CassetteKind {
+    CoiledCoil,
+    Disordered,
+    Structured,
+}
+
+impl CassetteKind {
+    fn label(self) -> &'static str {
+        match self {
+            CassetteKind::CoiledCoil => "coiled-coil-like",
+            CassetteKind::Disordered => "disordered cassette",
+            CassetteKind::Structured => "structured repeat (skipped)",
+        }
+    }
+}
+
+struct CassetteReport {
+    id: String,
+    start: usize,
+    end: usize,
+    period: usize,
+    max_z: f32,
+    disorder: f64,
+    complexity: f64,
+    heptad: f64,
+    kind: CassetteKind,
+    alignment: Option<cassettes::Alignment>,
+    motifs: Vec<(MotifInCassette, f64)>, // with expected sites in the cassette
+    heptad_sites: Vec<(String, usize, char, String)>, // MOD class, position, heptad letter, site
+    cartoon: String,
+}
+
+struct CoiledCoilReport {
+    start: usize,
+    end: usize,
+    score: f64,
+    disorder: f64,
+    complexity: f64,
+    sites: Vec<(String, usize, char, String)>,
+    clusters: Vec<String>,
+}
+
+struct ClusterReport {
+    class: String,
+    cluster: Cluster,
+    sites: Vec<Site>,
+    p_block: f64,
+    disorder: f64,
+    relation: String,
+    cassette: Option<String>,
+    spacing_periods: Option<f64>,
+}
+
+struct ProteinReport {
+    name: String,
+    accession: String,
+    length: usize,
+    disorder: f64,
+    cassettes: Vec<CassetteReport>,
+    coiled_coils: Vec<CoiledCoilReport>,
+    clusters: Vec<ClusterReport>,
+    coclusters: Vec<(String, String, usize, usize, f64, &'static str)>,
+}
+
+fn main() {
+    let o = parse_args();
+    let library = Library::load(&o.library)
+        .expect("library")
+        .expect("library exists");
+    let records = fasta::read(&o.input).expect("proteins");
+    let imported = o
+        .disorder
+        .as_deref()
+        .map(|p| disorder::read_scores(p).expect("disorder scores"));
+    let matrix = Matrix::edssmat62();
+    let settings = Settings::default();
+    let assigner = Assigner::new(&library, Filters::default());
+    let models: HashMap<&str, PatternModel> = library
+        .elms
+        .iter()
+        .filter_map(|(n, c)| Some((n.as_str(), PatternModel::new(c.regex.as_deref()?).ok()?)))
+        .collect();
+    let global = stats::global_composition();
+
+    // Periodicity and heptad thresholds from block shuffles of the input
+    let (mut null, mut heptad_null) = (Vec::new(), Vec::new());
+    let mut rng = Rng::new(20261206);
+    for r in &records {
+        for _ in 0..10 {
+            let s = block_shuffle(r.sequence.as_bytes(), BLOCK, &mut rng);
+            if o.threshold.is_none() {
+                null.extend(
+                    periodogram(&s, &matrix, &settings)
+                        .best(TOLERANCE, HARMONIC_RATIO, MIN_Z)
+                        .iter()
+                        .map(|b| b.1),
+                );
+            }
+            heptad_null.extend(cassettes::heptad_windows(&s, HEPTAD_WINDOW));
+        }
+    }
+    let quantile = |v: &mut Vec<f64>, q: f64| {
+        v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        v.get(((v.len() as f64 - 1.0) * q) as usize)
+            .copied()
+            .unwrap_or(f64::INFINITY)
+    };
+    let threshold = o.threshold.unwrap_or_else(|| {
+        let mut n: Vec<f64> = null.iter().map(|&x| x as f64).collect();
+        quantile(&mut n, 0.999) as f32
+    });
+    let heptad_threshold = quantile(&mut heptad_null, 0.999).max(COILED_COIL);
+    eprintln!(
+        "Periodicity threshold z = {threshold:.2}; heptad threshold {heptad_threshold:.2}; disorder from {}",
+        if imported.is_some() { "imported scores" } else { "FoldIndex" }
+    );
+
+    let next = AtomicUsize::new(0);
+    let reports = Mutex::new(Vec::new());
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            scope.spawn(|| {
+                let mut caches = assigner.caches();
+                let mut model_caches: HashMap<String, stats::ModelCache> = HashMap::new();
+                loop {
+                    let k = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(record) = records.get(k) else { break };
+                    let report = analyse(
+                        record,
+                        &o,
+                        &library,
+                        &assigner,
+                        &mut caches,
+                        &models,
+                        &mut model_caches,
+                        &global,
+                        &matrix,
+                        &settings,
+                        threshold,
+                        heptad_threshold,
+                        imported.as_ref(),
+                    );
+                    reports.lock().unwrap().push((k, report));
+                }
+            });
+        }
+    });
+    let mut reports = reports.into_inner().unwrap();
+    reports.sort_by_key(|r| r.0);
+    for (_, r) in &reports {
+        print!("{}", render(r));
+    }
+    if let Some(dir) = &o.tsv {
+        write_tsv(dir, reports.iter().map(|r| &r.1)).expect("tsv");
+    }
+    if let Some(dir) = &o.json {
+        write_json(dir, &records, reports.iter().map(|r| &r.1)).expect("json");
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn analyse(
+    record: &fasta::Record,
+    o: &Options,
+    library: &Library,
+    assigner: &Assigner,
+    caches: &mut melm::assign::Caches,
+    models: &HashMap<&str, PatternModel>,
+    model_caches: &mut HashMap<String, stats::ModelCache>,
+    global: &stats::Composition,
+    matrix: &Matrix,
+    settings: &Settings,
+    threshold: f32,
+    heptad_threshold: f64,
+    imported: Option<&HashMap<String, Vec<(usize, f64)>>>,
+) -> ProteinReport {
+    let seq = record.sequence.as_bytes();
+    let len = seq.len();
+    let accession = record
+        .id
+        .split('|')
+        .nth(1)
+        .unwrap_or(&record.id)
+        .to_string();
+    let name = record
+        .id
+        .split('|')
+        .nth(2)
+        .unwrap_or(&record.id)
+        .to_string();
+    let fallback = disorder::foldindex_disorder(seq);
+    let dis = match imported.and_then(|m| {
+        m.get(&record.id)
+            .or_else(|| m.get(&accession))
+            .or_else(|| m.get(&name))
+    }) {
+        Some(scores) => disorder::from_scores(scores, &fallback),
+        None => fallback,
+    };
+    let mut report = ProteinReport {
+        name: name.clone(),
+        accession: accession.clone(),
+        length: len,
+        disorder: if len > 0 {
+            disorder::fraction_disordered(&dis, 1, len)
+        } else {
+            0.0
+        },
+        cassettes: Vec::new(),
+        coiled_coils: Vec::new(),
+        clusters: Vec::new(),
+        coclusters: Vec::new(),
+    };
+    if len == 0 {
+        return report;
+    }
+
+    // ELM sites by class, and each class's expected matches per position
+    let mut by_class: HashMap<String, Vec<(usize, usize)>> = HashMap::new();
+    for a in assigner.assign(caches, &record.sequence, &Regions::default()) {
+        by_class.entry(a.elm).or_default().push((a.start, a.end));
+    }
+    let site_spans: HashMap<String, Vec<(usize, usize)>> = by_class
+        .iter()
+        .map(|(c, m)| {
+            (
+                c.clone(),
+                sites(m).iter().map(|s| (s.start, s.end)).collect(),
+            )
+        })
+        .collect();
+    let composition = stats::composition(seq, global, 20.0);
+    let mut cumulative: HashMap<String, std::rc::Rc<Vec<f64>>> = HashMap::new();
+    let mut cumulative_for =
+        |class: &str, cache: &mut HashMap<String, stats::ModelCache>| -> std::rc::Rc<Vec<f64>> {
+            cumulative
+                .entry(class.to_string())
+                .or_insert_with(|| {
+                    let model = &models[class];
+                    let mc = cache
+                        .entry(class.to_string())
+                        .or_insert_with(|| model.cache());
+                    let first = model.position_probabilities(mc, &composition, true);
+                    let rest = model.position_probabilities(mc, &composition, false);
+                    let mut c = vec![0.0];
+                    for i in 0..len {
+                        let p = if i == 0 {
+                            first.with_remaining(len)
+                        } else {
+                            rest.with_remaining(len - i)
+                        };
+                        c.push(c[i] + p);
+                    }
+                    std::rc::Rc::new(c)
+                })
+                .clone()
+        };
+
+    // Coiled-coil-like segments, with modification sites by heptad position
+    let heptad_sites = |start: usize, end: usize, register: usize| {
+        let mut out = Vec::new();
+        for (class, spans) in &site_spans {
+            if !class.starts_with("MOD_") {
+                continue;
+            }
+            for &(s, e) in spans.iter().filter(|(s, _)| *s >= start && *s <= end) {
+                out.push((
+                    class.clone(),
+                    s,
+                    cassettes::heptad_position(s - start, register),
+                    record.sequence[s - 1..e].to_string(),
+                ));
+            }
+        }
+        out.sort_by_key(|h: &(String, usize, char, String)| h.1);
+        out
+    };
+    for cc in cassettes::coiled_coils(seq, HEPTAD_WINDOW, heptad_threshold, MIN_COILED_COIL) {
+        report.coiled_coils.push(CoiledCoilReport {
+            start: cc.start,
+            end: cc.end,
+            score: cc.score,
+            disorder: disorder::fraction_disordered(&dis, cc.start, cc.end),
+            complexity: stats::windowed_complexity(&seq[cc.start - 1..cc.end], 40),
+            sites: heptad_sites(cc.start, cc.end, cc.register),
+            clusters: Vec::new(),
+        });
+    }
+
+    // Cassettes
+    let p = periodogram(seq, matrix, settings);
+    let best = p.best(TOLERANCE, HARMONIC_RATIO, MIN_Z);
+    for (n, region) in repeats::regions(&p, &best, threshold, 5, TOLERANCE)
+        .into_iter()
+        .enumerate()
+    {
+        let residues = &seq[region.start - 1..region.end];
+        let dfrac = disorder::fraction_disordered(&dis, region.start, region.end);
+        let (heptad, register) = cassettes::heptad_score(residues);
+        let in_coiled_coil = report.coiled_coils.iter().any(|cc| {
+            (region.end.min(cc.end) as f64 - region.start.max(cc.start) as f64 + 1.0)
+                / residues.len() as f64
+                >= 0.5
+        });
+        let complexity = stats::windowed_complexity(residues, 40);
+        let kind = if in_coiled_coil
+            || (heptad >= heptad_threshold && residues.len() >= MIN_COILED_COIL)
+        {
+            CassetteKind::CoiledCoil
+        } else if dfrac >= DISORDERED || complexity < FOLDED_COMPLEXITY {
+            CassetteKind::Disordered
+        } else {
+            CassetteKind::Structured
+        };
+        let mut c = CassetteReport {
+            id: format!("{name}:C{}", n + 1),
+            start: region.start,
+            end: region.end,
+            period: region.period,
+            max_z: region.max_z,
+            disorder: dfrac,
+            complexity,
+            heptad,
+            kind,
+            alignment: None,
+            motifs: Vec::new(),
+            heptad_sites: Vec::new(),
+            cartoon: String::new(),
+        };
+        if kind == CassetteKind::Structured && !o.include_ordered {
+            report.cassettes.push(c);
+            continue;
+        }
+        if kind == CassetteKind::CoiledCoil {
+            c.heptad_sites = heptad_sites(region.start, region.end, register);
+        }
+        if let Some(alignment) = cassettes::align(
+            residues,
+            region.start,
+            region.period,
+            matrix,
+            &AlignSettings::default(),
+        ) {
+            let mut motifs = Vec::new();
+            for (class, spans) in &site_spans {
+                let Some(m) = cassettes::motif_in_cassette(class, spans, &alignment) else {
+                    continue;
+                };
+                let cum = cumulative_for(class, model_caches);
+                let first = alignment.units.first().unwrap().start;
+                let last = alignment.units.last().unwrap().end;
+                let expected = cum[last] - cum[first - 1];
+                // Keep what's informative: motifs in phase with the unit,
+                // and one-offs or scattered sites that chance doesn't explain
+                let surprising =
+                    melm::clusters::ln_poisson_upper_tail(m.sites.len(), expected) < (0.05f64).ln();
+                let keep = match m.kind {
+                    MotifKind::Periodic | MotifKind::Degenerate | MotifKind::Variant => true,
+                    MotifKind::UnitSpecific => expected < 0.2 || surprising,
+                    MotifKind::Scattered => surprising,
+                };
+                if keep {
+                    motifs.push((m, expected));
+                }
+            }
+            motifs.sort_by(|a, b| {
+                let rank = |m: &MotifInCassette| match m.kind {
+                    MotifKind::Periodic => 0,
+                    MotifKind::Degenerate => 1,
+                    MotifKind::Variant => 2,
+                    MotifKind::Scattered => 3,
+                    MotifKind::UnitSpecific => 4,
+                };
+                (rank(&a.0), a.0.phase_p.partial_cmp(&b.0.phase_p).unwrap())
+                    .partial_cmp(&(rank(&b.0), std::cmp::Ordering::Equal))
+                    .unwrap()
+                    .then(a.0.class.cmp(&b.0.class))
+            });
+            let shown: Vec<MotifInCassette> = motifs.iter().map(|m| m.0.clone()).collect();
+            c.cartoon = cassettes::cartoon(&alignment, seq, &shown, 40);
+            c.motifs = motifs;
+            c.alignment = Some(alignment);
+        }
+        report.cassettes.push(c);
+    }
+
+    // Clusters, calibrated on block shuffles of this protein
+    let mut observed: Vec<(String, Cluster, Vec<Site>)> = Vec::new();
+    for (class, spans) in &site_spans {
+        if spans.len() < MIN_CLUSTER_SITES {
+            continue;
+        }
+        let class_sites: Vec<Site> = spans
+            .iter()
+            .map(|&(start, end)| Site { start, end })
+            .collect();
+        let cum = cumulative_for(class, model_caches);
+        if let Some(cl) = best_cluster(&class_sites, &cum, MIN_CLUSTER_SITES, MAX_SPAN) {
+            if cl.score >= CLUSTER_SCORE {
+                observed.push((class.clone(), cl, class_sites));
+            }
+        }
+    }
+    let mut beaten: HashMap<&str, u32> = HashMap::new();
+    let mut rng = Rng::new(record.sequence.len() as u64 * 7919 + 1);
+    for _ in 0..o.shuffles {
+        let shuffled = block_shuffle(seq, BLOCK, &mut rng);
+        let text = String::from_utf8_lossy(&shuffled);
+        let mut sb: HashMap<String, Vec<(usize, usize)>> = HashMap::new();
+        for a in assigner.assign(caches, &text, &Regions::default()) {
+            sb.entry(a.elm).or_default().push((a.start, a.end));
+        }
+        for (class, cl, _) in &observed {
+            let Some(m) = sb.get(class) else { continue };
+            let s = sites(m);
+            if s.len() < MIN_CLUSTER_SITES {
+                continue;
+            }
+            let cum = cumulative_for(class, model_caches);
+            if best_cluster(&s, &cum, MIN_CLUSTER_SITES, MAX_SPAN)
+                .is_some_and(|b| b.score >= cl.score)
+            {
+                *beaten.entry(class.as_str()).or_default() += 1;
+            }
+        }
+    }
+    for (class, cl, class_sites) in &observed {
+        let p_block =
+            (1.0 + *beaten.get(class.as_str()).unwrap_or(&0) as f64) / (1.0 + o.shuffles as f64);
+        if p_block > CLUSTER_P {
+            continue;
+        }
+        let dfrac = disorder::fraction_disordered(&dis, cl.start, cl.end);
+        let in_coiled_coil = report
+            .coiled_coils
+            .iter()
+            .any(|cc| cl.start <= cc.end && cc.start <= cl.end);
+        if dfrac < DISORDERED
+            && !in_coiled_coil
+            && stats::windowed_complexity(&seq[cl.start - 1..cl.end], 40) >= FOLDED_COMPLEXITY
+            && !o.include_ordered
+        {
+            continue;
+        }
+        // Relation to cassettes: the one it overlaps most
+        let mut relation = "landing strip, no sequence repeat".to_string();
+        let mut cassette = None;
+        let mut spacing_periods = None;
+        let span = (cl.end - cl.start + 1) as f64;
+        let contained: Vec<&str> = report
+            .cassettes
+            .iter()
+            .filter(|c| {
+                (c.kind != CassetteKind::Structured || o.include_ordered)
+                    && c.start >= cl.start
+                    && c.end <= cl.end
+            })
+            .map(|c| c.id.as_str())
+            .collect();
+        if !contained.is_empty() {
+            relation = format!("landing strip containing cassette {}", contained.join(", "));
+        }
+        if let Some((c, overlap)) = report
+            .cassettes
+            .iter()
+            .filter(|c| c.kind != CassetteKind::Structured || o.include_ordered)
+            .map(|c| {
+                (
+                    c,
+                    (cl.end.min(c.end) as f64 - cl.start.max(c.start) as f64 + 1.0).max(0.0) / span,
+                )
+            })
+            .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap())
+        {
+            if overlap >= 0.2 {
+                cassette = Some(c.id.clone());
+                spacing_periods = Some(cl.mean_spacing / c.period as f64);
+                let in_phase = c
+                    .motifs
+                    .iter()
+                    .find(|m| &m.0.class == class)
+                    .map(|m| m.0.kind);
+                relation = match in_phase {
+                    Some(MotifKind::Periodic) if overlap >= 0.5 => {
+                        format!("in cassette, in phase ({:.0}% inside)", overlap * 100.0)
+                    }
+                    Some(MotifKind::Degenerate) if overlap >= 0.5 => format!(
+                        "in cassette, in phase in some units ({:.0}% inside)",
+                        overlap * 100.0
+                    ),
+                    Some(MotifKind::Variant) if overlap >= 0.5 => format!(
+                        "in cassette, in phase in a unit variant ({:.0}% inside)",
+                        overlap * 100.0
+                    ),
+                    _ if !contained.is_empty() => relation.clone(),
+                    _ => format!(
+                        "partly in cassette, not in phase ({:.0}% inside)",
+                        overlap * 100.0
+                    ),
+                };
+            }
+        }
+        report.clusters.push(ClusterReport {
+            class: class.clone(),
+            cluster: cl.clone(),
+            sites: class_sites[cl.first..=cl.last].to_vec(),
+            p_block,
+            disorder: dfrac,
+            relation,
+            cassette,
+            spacing_periods,
+        });
+    }
+    report
+        .clusters
+        .sort_by(|a, b| b.cluster.score.partial_cmp(&a.cluster.score).unwrap());
+    for cc in report.coiled_coils.iter_mut() {
+        cc.clusters = report
+            .clusters
+            .iter()
+            .filter(|cl| cl.cluster.start <= cc.end && cc.start <= cl.cluster.end)
+            .map(|cl| format!("{} {}-{}", cl.class, cl.cluster.start, cl.cluster.end))
+            .collect();
+    }
+
+    // Co-clustering: overlapping clusters of different classes, split by
+    // whether their sites share residues (overlapping patterns) or not
+    for i in 0..report.clusters.len() {
+        for j in i + 1..report.clusters.len() {
+            let (a, b) = (&report.clusters[i], &report.clusters[j]);
+            if a.cluster.end < b.cluster.start || b.cluster.end < a.cluster.start {
+                continue;
+            }
+            let residues = |s: &[Site]| {
+                s.iter()
+                    .flat_map(|x| x.start..=x.end)
+                    .collect::<std::collections::HashSet<usize>>()
+            };
+            let (ra, rb) = (residues(&a.sites), residues(&b.sites));
+            let shared = ra.intersection(&rb).count() as f64 / ra.len().min(rb.len()).max(1) as f64;
+            let shared_sites = a
+                .sites
+                .iter()
+                .filter(|s| b.sites.iter().any(|t| s.start <= t.end && t.start <= s.end))
+                .count();
+            report.coclusters.push((
+                a.class.clone(),
+                b.class.clone(),
+                a.sites.len(),
+                shared_sites,
+                shared,
+                if shared >= 0.5 {
+                    "same sites (overlapping patterns)"
+                } else if shared_sites > 0 {
+                    "partly the same sites, partly interleaved"
+                } else {
+                    "interleaved, distinct sites"
+                },
+            ));
+        }
+    }
+    let _ = library;
+    report
+}
+
+fn render(r: &ProteinReport) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "\n=== {} ({}, {} aa, {:.0}% predicted disordered)",
+        r.name,
+        r.accession,
+        r.length,
+        r.disorder * 100.0
+    );
+    let active: Vec<&CassetteReport> = r
+        .cassettes
+        .iter()
+        .filter(|c| c.alignment.is_some())
+        .collect();
+    let skipped: Vec<&CassetteReport> = r
+        .cassettes
+        .iter()
+        .filter(|c| c.alignment.is_none())
+        .collect();
+    if r.cassettes.is_empty() {
+        let _ = writeln!(out, "No repeat regions.");
+    }
+    for c in &skipped {
+        let _ = writeln!(
+            out,
+            "{} {}-{} period {} ({}, {:.0}% predicted disordered, complexity {:.2})",
+            c.id,
+            c.start,
+            c.end,
+            c.period,
+            c.kind.label(),
+            c.disorder * 100.0,
+            c.complexity
+        );
+    }
+    for c in &active {
+        let a = c.alignment.as_ref().unwrap();
+        let _ = writeln!(
+            out,
+            "\n--- Cassette {} {}-{}: {}, period {} (z {:.1}), {} units, {:.0}% predicted disordered, complexity {:.2}, heptad score {:.2}",
+            c.id, c.start, c.end, c.kind.label(), c.period, c.max_z, a.units.len(), c.disorder * 100.0, c.complexity, c.heptad
+        );
+        let periodic: Vec<&str> = c
+            .motifs
+            .iter()
+            .filter(|m| m.0.kind == MotifKind::Periodic)
+            .map(|m| m.0.class.as_str())
+            .collect();
+        let category = if periodic.is_empty() {
+            "repeat without motif enrichment"
+        } else {
+            "motifs in the repeat unit"
+        };
+        let _ = writeln!(out, "Category: {category}");
+        out += &c.cartoon;
+        if !c.motifs.is_empty() {
+            let _ = writeln!(
+                out,
+                "{:<26} {:<13} {:>5} {:>6} {:>7} {:>9} {:>9} {:>4} {:>6} {:>9} {:>6} {:>6}",
+                "class",
+                "kind",
+                "sites",
+                "units",
+                "expect",
+                "phase R",
+                "phase p",
+                "/u",
+                "col",
+                "modulo p",
+                "space",
+                "cons"
+            );
+            for (m, expected) in &c.motifs {
+                let _ = writeln!(
+                    out,
+                    "{:<26} {:<13} {:>5} {:>3}/{:<2} {:>7.2} {:>9.2} {:>9.1e} {:>4} {:>6} {:>9.1e} {:>5.1}p {:>5.2}x",
+                    m.class,
+                    m.kind.label(),
+                    m.sites.len(),
+                    m.units_with,
+                    a.units.len(),
+                    expected,
+                    m.phase_r,
+                    m.phase_p,
+                    m.per_unit,
+                    m.column,
+                    m.modulo_p,
+                    m.spacing_periods,
+                    m.relative_conservation
+                );
+                if !m.missing_units.is_empty() && m.kind == MotifKind::Periodic {
+                    let missing: Vec<String> = m
+                        .missing_units
+                        .iter()
+                        .map(|u| format!("{}-{}", a.units[*u].start, a.units[*u].end))
+                        .collect();
+                    let _ = writeln!(out, "{:>28}missing from units {}", "", missing.join(", "));
+                }
+                if m.kind == MotifKind::UnitSpecific {
+                    let at: Vec<String> = m.sites.iter().map(|s| s.to_string()).collect();
+                    let _ = writeln!(out, "{:>28}one-off at {}", "", at.join(", "));
+                }
+            }
+        }
+        if !c.heptad_sites.is_empty() {
+            let _ = writeln!(out, "Modification sites by heptad position (a/d = core, e/g = flanking salt bridges, b/c/f = surface):");
+            for (class, pos, letter, site) in &c.heptad_sites {
+                let _ = writeln!(out, "  {letter}  {pos:>5}  {class:<24} {site}");
+            }
+        }
+    }
+    for cc in &r.coiled_coils {
+        let _ =
+            writeln!(
+            out,
+            "\n--- {} {}-{} (heptad score {:.2}, {:.0}% predicted disordered, complexity {:.2})",
+            if cc.disorder < DISORDERED && cc.complexity >= FOLDED_COMPLEXITY {
+                "Heptad segment in ordered sequence (possibly a helix of a folded domain)"
+            } else {
+                "Coiled-coil-like segment"
+            },
+            cc.start, cc.end, cc.score, cc.disorder * 100.0, cc.complexity
+        );
+        if cc.sites.is_empty() {
+            let _ = writeln!(out, "No modification sites.");
+        } else {
+            let _ = writeln!(out, "Modification sites by heptad position (a/d = core, e/g = flanking salt bridges, b/c/f = surface):");
+            for (class, pos, letter, site) in &cc.sites {
+                let _ = writeln!(out, "  {letter}  {pos:>5}  {class:<24} {site}");
+            }
+        }
+        if !cc.clusters.is_empty() {
+            let _ = writeln!(
+                out,
+                "Overlapping motif clusters: {}",
+                cc.clusters.join("; ")
+            );
+        }
+    }
+    if !r.clusters.is_empty() {
+        let _ = writeln!(
+            out,
+            "\n--- Motif clusters (block-shuffle p ≤ {CLUSTER_P}, mostly disordered)"
+        );
+        for cl in &r.clusters {
+            let c = &cl.cluster;
+            let _ = writeln!(
+                out,
+                "{:<26} {:>5}-{:<5} {:>2} sites (expected {:.2}) score {:>5.1} p {:.2}  spacing {:.1}±{:.1}{}  {}",
+                cl.class,
+                c.start,
+                c.end,
+                c.sites,
+                c.expected,
+                c.score,
+                cl.p_block,
+                c.mean_spacing,
+                c.spacing_sd,
+                cl.spacing_periods.map_or(String::new(), |s| format!(" ({s:.2} periods)")),
+                cl.relation
+            );
+        }
+    }
+    if !r.coclusters.is_empty() {
+        let _ = writeln!(out, "\n--- Co-clustering classes");
+        for (a, b, n, shared, frac, kind) in &r.coclusters {
+            let _ = writeln!(
+                out,
+                "{a} + {b}: {shared} of {n} sites overlap, {:.0}% of residues shared: {kind}",
+                frac * 100.0
+            );
+        }
+    }
+    out
+}
+
+fn write_tsv<'a>(
+    dir: &str,
+    reports: impl Iterator<Item = &'a ProteinReport>,
+) -> std::io::Result<()> {
+    use std::io::Write;
+    std::fs::create_dir_all(dir)?;
+    let mut cassettes = std::fs::File::create(format!("{dir}/cassettes.tsv"))?;
+    let mut motifs = std::fs::File::create(format!("{dir}/cassette_motifs.tsv"))?;
+    let mut clusters = std::fs::File::create(format!("{dir}/clusters.tsv"))?;
+    let mut coclusters = std::fs::File::create(format!("{dir}/coclusters.tsv"))?;
+    let mut coiled = std::fs::File::create(format!("{dir}/coiled_coils.tsv"))?;
+    writeln!(
+        coiled,
+        "protein\tstart\tend\theptad_score\tdisorder\tcomplexity\tmod_sites\toverlapping_clusters"
+    )?;
+    writeln!(cassettes, "cassette\tprotein\tstart\tend\tperiod\tmax_z\tunits\tdisorder\tcomplexity\theptad\tkind\tperiodic_motifs")?;
+    writeln!(motifs, "cassette\tclass\tkind\tsites\tunits_with\tunits\texpected\tphase_r\tphase_p\tper_unit\tcolumn\tmodulo_r\tmodulo_p\tmean_spacing\tspacing_periods\trelative_conservation\tsite_starts")?;
+    writeln!(clusters, "protein\tclass\tstart\tend\tsites\texpected\tscore\tp_block\tdisorder\tmean_spacing\tspacing_sd\tspacing_cv\tcassette\tspacing_periods\trelation\tsite_starts")?;
+    writeln!(
+        coclusters,
+        "protein\tclass_a\tclass_b\tsites_a\tsites_overlapping\tshared_residue_fraction\tkind"
+    )?;
+    for r in reports {
+        for c in &r.cassettes {
+            let units = c.alignment.as_ref().map_or(0, |a| a.units.len());
+            let periodic: Vec<&str> = c
+                .motifs
+                .iter()
+                .filter(|m| m.0.kind == MotifKind::Periodic)
+                .map(|m| m.0.class.as_str())
+                .collect();
+            writeln!(
+                cassettes,
+                "{}\t{}\t{}\t{}\t{}\t{:.2}\t{}\t{:.3}\t{:.3}\t{:.3}\t{}\t{}",
+                c.id,
+                r.accession,
+                c.start,
+                c.end,
+                c.period,
+                c.max_z,
+                units,
+                c.disorder,
+                c.complexity,
+                c.heptad,
+                c.kind.label(),
+                periodic.join(",")
+            )?;
+            for (m, e) in &c.motifs {
+                let starts: Vec<String> = m.sites.iter().map(|s| s.to_string()).collect();
+                writeln!(
+                    motifs,
+                    "{}\t{}\t{}\t{}\t{}\t{}\t{:.4}\t{:.3}\t{:.3e}\t{}\t{}\t{:.3}\t{:.3e}\t{:.2}\t{:.3}\t{:.3}\t{}",
+                    c.id, m.class, m.kind.label(), m.sites.len(), m.units_with, units, e, m.phase_r, m.phase_p, m.per_unit, m.column, m.modulo_r, m.modulo_p, m.mean_spacing, m.spacing_periods, m.relative_conservation, starts.join(",")
+                )?;
+            }
+        }
+        for cl in &r.clusters {
+            let c = &cl.cluster;
+            let starts: Vec<String> = cl.sites.iter().map(|s| s.start.to_string()).collect();
+            writeln!(
+                clusters,
+                "{}\t{}\t{}\t{}\t{}\t{:.4}\t{:.2}\t{:.3}\t{:.3}\t{:.2}\t{:.2}\t{:.3}\t{}\t{}\t{}\t{}",
+                r.accession, cl.class, c.start, c.end, c.sites, c.expected, c.score, cl.p_block, cl.disorder, c.mean_spacing, c.spacing_sd, c.spacing_cv(),
+                cl.cassette.as_deref().unwrap_or(""), cl.spacing_periods.map_or(String::new(), |s| format!("{s:.3}")), cl.relation, starts.join(",")
+            )?;
+        }
+        for cc in &r.coiled_coils {
+            let sites: Vec<String> = cc
+                .sites
+                .iter()
+                .map(|(c, p, l, s)| format!("{c}:{p}:{l}:{s}"))
+                .collect();
+            writeln!(
+                coiled,
+                "{}\t{}\t{}\t{:.3}\t{:.3}\t{:.3}\t{}\t{}",
+                r.accession,
+                cc.start,
+                cc.end,
+                cc.score,
+                cc.disorder,
+                cc.complexity,
+                sites.join(","),
+                cc.clusters.join(";")
+            )?;
+        }
+        for (a, b, n, shared, frac, kind) in &r.coclusters {
+            writeln!(
+                coclusters,
+                "{}\t{a}\t{b}\t{n}\t{shared}\t{frac:.3}\t{kind}",
+                r.accession
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Per cassette JSON (aligned units and motif placements), for plotting
+fn write_json<'a>(
+    dir: &str,
+    records: &[fasta::Record],
+    reports: impl Iterator<Item = &'a ProteinReport>,
+) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    for r in reports {
+        let record = records
+            .iter()
+            .find(|x| x.id.contains(&r.accession))
+            .unwrap();
+        let seq = record.sequence.as_bytes();
+        for c in r.cassettes.iter().filter(|c| c.alignment.is_some()) {
+            let a = c.alignment.as_ref().unwrap();
+            let units: Vec<serde_json::Value> = a
+                .units
+                .iter()
+                .map(|u| {
+                    let residues: Vec<serde_json::Value> = (u.start..=u.end)
+                        .map(|pos| {
+                            let pl = a.place(pos).unwrap();
+                            serde_json::json!({"pos": pos, "aa": (seq[pos - 1] as char).to_string(), "column": pl.column, "inserted": pl.inserted})
+                        })
+                        .collect();
+                    serde_json::json!({"start": u.start, "end": u.end, "residues": residues})
+                })
+                .collect();
+            let columns: Vec<serde_json::Value> = a
+                .columns
+                .iter()
+                .map(|col| serde_json::json!({"consensus": (col.consensus as char).to_string(), "information": col.information, "occupancy": col.occupancy, "insertions": col.insertions}))
+                .collect();
+            let motifs: Vec<serde_json::Value> = c
+                .motifs
+                .iter()
+                .map(|(m, e)| serde_json::json!({"class": m.class, "kind": m.kind.label(), "spans": m.spans, "units_with": m.units_with, "phase_p": m.phase_p, "expected": e}))
+                .collect();
+            let doc = serde_json::json!({
+                "cassette": c.id, "protein": r.accession, "name": r.name, "start": c.start, "end": c.end,
+                "period": c.period, "kind": c.kind.label(), "disorder": c.disorder, "heptad": c.heptad,
+                "columns": columns, "units": units, "motifs": motifs,
+            });
+            std::fs::write(
+                format!("{dir}/{}.json", c.id.replace(':', "_")),
+                serde_json::to_string_pretty(&doc).unwrap(),
+            )?;
+        }
+    }
+    Ok(())
+}

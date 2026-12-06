@@ -264,6 +264,21 @@ pub fn complexity(residues: &[u8]) -> f64 {
     ln_ways / (n as f64 * 20f64.ln())
 }
 
+/// Mean Wootton-Federhen complexity over windows of `window` residues
+/// (stepping by 5), which unlike whole-region complexity doesn't depend on
+/// the region's length. Folded domains are typically around 0.7 or more,
+/// disordered low-complexity repeats well below.
+pub fn windowed_complexity(residues: &[u8], window: usize) -> f64 {
+    if residues.len() <= window {
+        return complexity(residues);
+    }
+    let values: Vec<f64> = (0..=residues.len() - window)
+        .step_by(5)
+        .map(|i| complexity(&residues[i..i + window]))
+        .collect();
+    values.iter().sum::<f64>() / values.len() as f64
+}
+
 /// Small, fast, seedable PRNG (SplitMix64) so results are reproducible
 pub struct Rng(u64);
 

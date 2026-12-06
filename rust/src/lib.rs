@@ -4,8 +4,10 @@
 
 pub mod anchor;
 pub mod assign;
+pub mod cassettes;
 pub mod cli;
 pub mod clusters;
+pub mod disorder;
 pub mod fasta;
 pub mod library;
 pub mod repeats;
