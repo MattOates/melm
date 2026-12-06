@@ -149,6 +149,10 @@ def plot_architecture(doc, path, region=None):
     for c in doc["cassettes"]:
         if c["family"] and c["family"] not in families:
             families.append(c["family"])
+    # Low-complexity tracts: thin grey bars on the backbone, not cassettes
+    for t in doc.get("tracts", []):
+        if inside(t["start"], t["end"]):
+            ax.add_patch(Rectangle((t["start"], cassette_y - 0.1), t["end"] - t["start"] + 1, 0.2, facecolor="#9a9a9a", linewidth=0, zorder=1.5))
     levels = [[] for _ in range(3)]  # occupied (start, end) per label level
     below = []  # occupied spans for motif text under the cassettes
 
@@ -215,6 +219,7 @@ def plot_architecture(doc, path, region=None):
     handles = [Patch(facecolor=FAMILY_COLOURS[i % len(FAMILY_COLOURS)], edgecolor="black", label=f"family {f}") for i, f in enumerate(families) if f in shown]
     handles += [
         Patch(facecolor="#dddddd", hatch="///", edgecolor="#777777", label="structured repeat"),
+        Patch(facecolor="#9a9a9a", label="low-complexity tract"),
         Patch(facecolor="#9fb8d3", edgecolor="black", label="lighter: unit subtype b/c"),
         Patch(facecolor="#d62728", label="motif site"),
     ]

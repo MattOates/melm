@@ -218,6 +218,62 @@ struct ProteinReport {
     /// A subtype of a mixed cassette like another cassette: (cassette,
     /// subtype, other cassette, similarity)
     subtype_matches: Vec<(usize, usize, usize, f64)>,
+    /// Homopolymer and short degenerate repeats: periodic sequence with no
+    /// unit for motifs to repeat in, kept out of the cassette analysis
+    tracts: Vec<Tract>,
+}
+
+struct Tract {
+    start: usize,
+    end: usize,
+    /// Residues the tract is made of, commonest first
+    residues: String,
+}
+
+impl Tract {
+    fn name(&self) -> String {
+        let len = self.end - self.start + 1;
+        if self.residues.len() == 1 {
+            format!("poly{}{}", self.residues, len)
+        } else {
+            format!("{}-rich{}", self.residues, len)
+        }
+    }
+}
+
+/// A repeat region that is really a low-complexity tract: a period of 2-3,
+/// or one residue making up half of it. Trimmed to its main residues (each
+/// at least a fifth of the region), since the periodogram's windows carry
+/// the region into the flanks.
+fn low_complexity(start: usize, residues: &[u8], period: usize) -> Option<Tract> {
+    let mut counts: HashMap<u8, usize> = HashMap::new();
+    for &r in residues {
+        *counts.entry(r.to_ascii_uppercase()).or_default() += 1;
+    }
+    let mut ranked: Vec<(u8, usize)> = counts.into_iter().collect();
+    ranked.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    let n = residues.len() as f64;
+    if period > 3 && (ranked[0].1 as f64) < 0.5 * n {
+        return None;
+    }
+    let main: Vec<u8> = ranked
+        .iter()
+        .enumerate()
+        .filter(|(k, r)| *k == 0 || r.1 as f64 >= 0.2 * n)
+        .take(3)
+        .map(|(_, r)| r.0)
+        .collect();
+    let first = residues
+        .iter()
+        .position(|r| main.contains(&r.to_ascii_uppercase()))?;
+    let last = residues
+        .iter()
+        .rposition(|r| main.contains(&r.to_ascii_uppercase()))?;
+    Some(Tract {
+        start: start + first,
+        end: start + last,
+        residues: String::from_utf8(main).unwrap(),
+    })
 }
 
 /// How a mixture's subtypes are arranged: in contiguous blocks (a run per
@@ -418,6 +474,7 @@ fn analyse(
         disorder_track: Vec::new(),
         similarities: Vec::new(),
         subtype_matches: Vec::new(),
+        tracts: Vec::new(),
     };
     if len == 0 {
         return report;
@@ -498,11 +555,12 @@ fn analyse(
     // Cassettes
     let p = periodogram(seq, matrix, settings);
     let best = p.best(TOLERANCE, HARMONIC_RATIO, MIN_Z);
-    for (n, region) in repeats::regions(&p, &best, threshold, 5, TOLERANCE)
-        .into_iter()
-        .enumerate()
-    {
+    for region in repeats::regions(&p, &best, threshold, 5, TOLERANCE) {
         let residues = &seq[region.start - 1..region.end];
+        if let Some(tract) = low_complexity(region.start, residues, region.period) {
+            report.tracts.push(tract);
+            continue;
+        }
         let dfrac = disorder::fraction_disordered(&dis, region.start, region.end);
         let (heptad, register) = cassettes::heptad_score(residues);
         let in_coiled_coil = report.coiled_coils.iter().any(|cc| {
@@ -521,7 +579,7 @@ fn analyse(
             CassetteKind::Structured
         };
         let mut c = CassetteReport {
-            id: format!("{name}:C{}", n + 1),
+            id: format!("{name}:C{}", report.cassettes.len() + 1),
             start: region.start,
             end: region.end,
             period: region.period,
@@ -966,6 +1024,19 @@ fn architecture(r: &ProteinReport) -> String {
                 })
         })
     );
+    if !r.tracts.is_empty() {
+        let _ = writeln!(
+            out,
+            "  {:<10}{}",
+            "low cplx",
+            track(&|from, to| {
+                r.tracts
+                    .iter()
+                    .find(|t| t.start <= to && from <= t.end)
+                    .map(|t| t.residues.chars().next().unwrap().to_ascii_lowercase())
+            })
+        );
+    }
     // Unit subtypes along mixed and composite cassettes: residue ranges
     // with their subtype letter
     let mut typed: Vec<(usize, usize, char)> = Vec::new();
@@ -1041,7 +1112,7 @@ fn architecture(r: &ProteinReport) -> String {
             })
         );
     }
-    let legend = "  disorder ~ disordered, = ordered; cassettes by family letter, # structured repeat (not analysed); unit subtypes a/b/c; coils h; clusters * site, - cluster span";
+    let legend = "  disorder ~ disordered, = ordered; cassettes by family letter, # structured repeat (not analysed); low-complexity tracts by main residue; unit subtypes a/b/c; coils h; clusters * site, - cluster span";
     let _ = writeln!(out, "{legend}");
 
     // Linear order: N-term, cassettes and linkers, C-term
@@ -1231,7 +1302,19 @@ fn render(r: &ProteinReport) -> String {
             c.complexity
         );
     }
-    if !r.cassettes.is_empty() || !r.coiled_coils.is_empty() {
+    if !r.tracts.is_empty() {
+        let list: Vec<String> = r
+            .tracts
+            .iter()
+            .map(|t| format!("{} {}-{}", t.name(), t.start, t.end))
+            .collect();
+        let _ = writeln!(
+            out,
+            "Low-complexity tracts (not analysed as cassettes): {}",
+            list.join(", ")
+        );
+    }
+    if !r.cassettes.is_empty() || !r.coiled_coils.is_empty() || !r.tracts.is_empty() {
         out += &architecture(r);
     }
     for c in &active {
@@ -1552,7 +1635,8 @@ fn architecture_json(r: &ProteinReport) -> serde_json::Value {
         .collect();
     serde_json::json!({
         "protein": r.accession, "name": r.name, "length": r.length, "disorder": r.disorder_track,
-        "cassettes": cassettes, "similarities": similarities, "coiled_coils": coils, "clusters": clusters,
+        "cassettes": cassettes, "similarities": similarities,
+        "tracts": r.tracts.iter().map(|t| serde_json::json!({"start": t.start, "end": t.end, "residues": t.residues, "name": t.name()})).collect::<Vec<_>>(), "coiled_coils": coils, "clusters": clusters,
     })
 }
 
@@ -1569,7 +1653,7 @@ fn write_json<'a>(
             .find(|x| x.id.contains(&r.accession))
             .unwrap();
         let seq = record.sequence.as_bytes();
-        if !r.cassettes.is_empty() || !r.coiled_coils.is_empty() {
+        if !r.cassettes.is_empty() || !r.coiled_coils.is_empty() || !r.tracts.is_empty() {
             std::fs::write(
                 format!("{dir}/{}_architecture.json", r.name),
                 serde_json::to_string_pretty(&architecture_json(r)).unwrap(),

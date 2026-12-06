@@ -217,6 +217,21 @@ Examples from the test proteins:
 - **Pan1 TQPVQP cassette**: a near-perfect repeat with no ELM motif, a
   candidate for an unannotated one.
 
+## Low-complexity tracts are not cassettes
+
+The point of a cassette is a unit that motifs can repeat in, with the
+exceptions embedded in it. Homopolymers and 2-3 residue degenerate repeats
+have no such unit: a polyQ matches itself at every lag, and its clustered
+residues beat the composition correction, so the periodogram reports it
+(with flanks, since its windows reach past the tract). A region with period
+2-3, or with one residue making up half of it, is therefore reported as a
+**low-complexity tract** (e.g. `polyQ15 144-158`, `GP-rich24`), trimmed to
+its main residues and shown on its own schematic track. It gets no
+alignment, families or subtypes. On the ELM proteins this removed 272 of
+630 regions, mostly GP-rich, polyQ, polyP and polyA tracts, and left 358
+cassettes. Of those, 82 have a motif periodic in the unit, and 62 of the 82
+also carry exceptions (degenerate, unit-variant or one-off motifs).
+
 ## Several cassettes in one protein: the architecture view
 
 Proteins often carry more than one cassette, of one unit or several,
