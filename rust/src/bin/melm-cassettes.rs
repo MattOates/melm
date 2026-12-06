@@ -52,8 +52,8 @@ const FOLDED_COMPLEXITY: f64 = 0.66;
 const HEPTAD_WINDOW: usize = 35;
 const MIN_COILED_COIL: usize = 21;
 /// Cassettes whose unit profiles are at least this similar (and whose
-/// periods are within 25%) are the same family
-const FAMILY_SIMILARITY: f64 = 0.5;
+/// periods are within 25%) are the same group
+const GROUP_SIMILARITY: f64 = 0.5;
 /// Unit subtypes are reported at this permutation p-value
 const SUBTYPE_P: f64 = 0.01;
 /// Width of the architecture schematic in characters
@@ -157,7 +157,7 @@ struct CassetteReport {
     motifs: Vec<(MotifInCassette, f64)>, // with expected sites in the cassette
     heptad_sites: Vec<(String, usize, char, String)>, // MOD class, position, heptad letter, site
     cartoon: String,
-    /// Family letter and occurrence, e.g. A2 for the second cassette of family A
+    /// Group letter and occurrence, e.g. A2 for the second cassette of group A
     label: String,
     /// Carries ELM motifs (in phase with the unit, or beyond chance)
     elm_bearing: bool,
@@ -735,7 +735,7 @@ fn analyse(
             c.elm_bearing = elm_bearing && c.alignment.as_ref().unwrap().full_units() >= 2;
         }
         // Repeats without an in-phase ELM class are still reported, as
-        // plain repeats: no motif table, families or subtypes
+        // plain repeats: no motif table, groups or subtypes
         c.analysed = c.elm_bearing || (o.all_repeats && c.alignment.is_some());
         if !c.analysed && c.kind != CassetteKind::Structured {
             c.composite = None;
@@ -935,19 +935,19 @@ fn analyse(
             ));
         }
     }
-    assign_families(&mut report, matrix);
+    assign_groups(&mut report, matrix);
     report.disorder_track = dis;
     let _ = library;
     report
 }
 
-/// Group a protein's aligned cassettes into families by unit profile
+/// Group a protein's aligned cassettes into groups by unit profile
 /// similarity and label them A1, B1, A2, ... in sequence order
-fn assign_families(report: &mut ProteinReport, matrix: &Matrix) {
+fn assign_groups(report: &mut ProteinReport, matrix: &Matrix) {
     let aligned: Vec<usize> = (0..report.cassettes.len())
         .filter(|&i| report.cassettes[i].alignment.is_some() && report.cassettes[i].analysed)
         .collect();
-    let mut family: Vec<usize> = (0..report.cassettes.len()).collect();
+    let mut group: Vec<usize> = (0..report.cassettes.len()).collect();
     fn root(f: &mut [usize], mut i: usize) -> usize {
         while f[i] != i {
             f[i] = f[f[i]];
@@ -968,9 +968,9 @@ fn assign_families(report: &mut ProteinReport, matrix: &Matrix) {
                 matrix,
             );
             report.similarities.push((i, j, sim));
-            if sim >= FAMILY_SIMILARITY {
-                let (ri, rj) = (root(&mut family, i), root(&mut family, j));
-                family[ri.max(rj)] = ri.min(rj);
+            if sim >= GROUP_SIMILARITY {
+                let (ri, rj) = (root(&mut group, i), root(&mut group, j));
+                group[ri.max(rj)] = ri.min(rj);
             }
         }
     }
@@ -981,9 +981,9 @@ fn assign_families(report: &mut ProteinReport, matrix: &Matrix) {
         };
         for (k, profile) in t.profiles.iter().enumerate() {
             for &j in aligned.iter().filter(|&&j| j != i) {
-                // Only other families: within its own family a subtype is
+                // Only other groups: within its own group a subtype is
                 // like the other cassettes by construction
-                if root(&mut family, i) == root(&mut family, j) {
+                if root(&mut group, i) == root(&mut group, j) {
                     continue;
                 }
                 let b = &report.cassettes[j];
@@ -997,7 +997,7 @@ fn assign_families(report: &mut ProteinReport, matrix: &Matrix) {
                     &b.alignment.as_ref().unwrap().profile,
                     matrix,
                 );
-                if sim >= FAMILY_SIMILARITY {
+                if sim >= GROUP_SIMILARITY {
                     report.subtype_matches.push((i, k, j, sim));
                 }
             }
@@ -1005,7 +1005,7 @@ fn assign_families(report: &mut ProteinReport, matrix: &Matrix) {
     }
     let mut letters: HashMap<usize, (char, usize)> = HashMap::new();
     for &i in &aligned {
-        let r = root(&mut family, i);
+        let r = root(&mut group, i);
         let next = (b'A' + letters.len().min(25) as u8) as char;
         let e = letters.entry(r).or_insert((next, 0));
         e.1 += 1;
@@ -1013,11 +1013,11 @@ fn assign_families(report: &mut ProteinReport, matrix: &Matrix) {
     }
 }
 
-fn family_of(label: &str) -> char {
+fn group_of(label: &str) -> char {
     label.chars().next().unwrap_or('?')
 }
 
-/// End-to-end schematic of a protein: disorder, cassettes by family, coiled
+/// End-to-end schematic of a protein: disorder, cassettes by group, coiled
 /// coils and the strongest motif clusters on one scale, then the order of
 /// cassettes and linkers as a line
 fn architecture(r: &ProteinReport) -> String {
@@ -1080,7 +1080,7 @@ fn architecture(r: &ProteinReport) -> String {
                     } else if c.plain() {
                         'r'
                     } else {
-                        family_of(&c.label)
+                        group_of(&c.label)
                     }
                 })
         })
@@ -1173,7 +1173,7 @@ fn architecture(r: &ProteinReport) -> String {
             })
         );
     }
-    let legend = "  disorder ~ disordered, = ordered; ELM cassettes by family letter, r plain repeat (no ELM in phase), # structured repeat; low-complexity tracts by main residue; unit subtypes a/b/c; coils h; clusters * site, - cluster span";
+    let legend = "  disorder ~ disordered, = ordered; ELM cassettes by group letter, r plain repeat (no ELM in phase), # structured repeat; low-complexity tracts by main residue; unit subtypes a/b/c; coils h; clusters * site, - cluster span";
     let _ = writeln!(out, "{legend}");
 
     // Linear order: N-term, cassettes and linkers, C-term
@@ -1218,7 +1218,7 @@ fn architecture(r: &ProteinReport) -> String {
     line.push('C');
     let _ = writeln!(out, "  {line}");
 
-    // Families: members, similarity, and how they're arranged
+    // Groups: members, similarity, and how they're arranged
     let labelled: Vec<&CassetteReport> = r
         .cassettes
         .iter()
@@ -1226,14 +1226,14 @@ fn architecture(r: &ProteinReport) -> String {
         .collect();
     let mut order: Vec<char> = Vec::new();
     for c in &labelled {
-        let f = family_of(&c.label);
+        let f = group_of(&c.label);
         if !order.contains(&f) {
             order.push(f);
         }
     }
     for f in &order {
         let members: Vec<usize> = (0..r.cassettes.len())
-            .filter(|&i| !r.cassettes[i].label.is_empty() && family_of(&r.cassettes[i].label) == *f)
+            .filter(|&i| !r.cassettes[i].label.is_empty() && group_of(&r.cassettes[i].label) == *f)
             .collect();
         let sims: Vec<f64> = r
             .similarities
@@ -1254,7 +1254,7 @@ fn architecture(r: &ProteinReport) -> String {
             .collect();
         let _ = writeln!(
             out,
-            "  Family {f}: {}; period {}{}",
+            "  Group {f}: {}; period {}{}",
             ids.join(", "),
             periods.join("/"),
             if sims.is_empty() {
@@ -1268,25 +1268,25 @@ fn architecture(r: &ProteinReport) -> String {
             }
         );
     }
-    let sequence: Vec<char> = labelled.iter().map(|c| family_of(&c.label)).collect();
+    let sequence: Vec<char> = labelled.iter().map(|c| group_of(&c.label)).collect();
     if sequence.len() >= 2 {
         let text: String = sequence
             .iter()
             .map(|c| c.to_string())
             .collect::<Vec<_>>()
             .join(" ");
-        // Interleaved: a family recurs after another family's cassette
+        // Interleaved: a group recurs after another group's cassette
         let interleaved = (0..sequence.len()).any(|i| {
             (i + 1..sequence.len()).any(|j| {
                 sequence[j] == sequence[i] && sequence[i + 1..j].iter().any(|&x| x != sequence[i])
             })
         });
         let kind = if order.len() == 1 {
-            "one family, repeated in separate blocks"
+            "one group, repeated in separate blocks"
         } else if interleaved {
-            "interleaved families"
+            "interleaved groups"
         } else {
-            "distinct families in sequence"
+            "distinct groups in sequence"
         };
         let _ = writeln!(out, "  Order: {text} ({kind})");
     }
@@ -1695,7 +1695,7 @@ fn architecture_json(r: &ProteinReport) -> serde_json::Value {
                 .map(|t| serde_json::json!({"types": t.types, "pattern": t.pattern, "p": t.p, "arrangement": arrangement(&t.pattern)}));
             serde_json::json!({
                 "id": c.id, "label": c.label, "class": c.class(),
-                "family": if c.label.is_empty() || c.plain() { None } else { Some(family_of(&c.label).to_string()) },
+                "group": if c.label.is_empty() || c.plain() { None } else { Some(group_of(&c.label).to_string()) },
                 "start": c.start, "end": c.end, "period": c.period, "z": c.max_z, "kind": c.kind.label(),
                 "units": c.alignment.as_ref().map(|a| a.units.iter().map(|u| [u.start, u.end]).collect::<Vec<_>>()),
                 "periodic_motifs": c.motifs.iter().filter(|m| m.0.kind == MotifKind::Periodic).map(|m| m.0.class.clone()).collect::<Vec<_>>(),

@@ -4,7 +4,7 @@
     python3 dev/plot-cassette.py CASSETTE.json [NAME_architecture.json ...] --out DIR
 
 A *_architecture.json file is drawn as an end-to-end schematic of the
-protein: predicted disorder, cassettes coloured by family with their unit
+protein: predicted disorder, cassettes coloured by group with their unit
 boundaries, coiled coils, and the strongest motif clusters with their sites.
 
 For each cassette: conservation (bits) and occupancy per column of the
@@ -107,7 +107,7 @@ def plot(doc, path):
     plt.close(fig)
 
 
-FAMILY_COLOURS = ["#4e79a7", "#f28e2b", "#59a14f", "#e15759", "#76b7b2", "#edc948", "#b07aa1", "#ff9da7", "#9c755f"]
+GROUP_COLOURS = ["#4e79a7", "#f28e2b", "#59a14f", "#e15759", "#76b7b2", "#edc948", "#b07aa1", "#ff9da7", "#9c755f"]
 
 
 def plot_architecture(doc, path, region=None):
@@ -145,10 +145,10 @@ def plot_architecture(doc, path, region=None):
 
     ax.plot([lo, hi], [cassette_y] * 2, color="#444444", linewidth=1.5, zorder=1)
     ax.text(label_x, cassette_y, "cassettes", ha="right", va="center", fontsize=8)
-    families = []
+    groups = []
     for c in doc["cassettes"]:
-        if c["family"] and c["family"] not in families:
-            families.append(c["family"])
+        if c["group"] and c["group"] not in groups:
+            groups.append(c["group"])
     # Low-complexity tracts: thin grey bars on the backbone, not cassettes
     for t in doc.get("tracts", []):
         if inside(t["start"], t["end"]):
@@ -172,10 +172,10 @@ def plot_architecture(doc, path, region=None):
                     ax.text(centre, cassette_y + 0.38 + 0.42 * k, text, ha="center", va="bottom", fontsize=7, color="#555555")
                     break
             continue
-        if c["family"] is None:
+        if c["group"] is None:
             ax.add_patch(Rectangle((c["start"], cassette_y - 0.25), width, 0.5, facecolor="#dddddd", edgecolor="#777777", hatch="///", linewidth=0.6, zorder=2))
             continue
-        colour = FAMILY_COLOURS[families.index(c["family"]) % len(FAMILY_COLOURS)]
+        colour = GROUP_COLOURS[groups.index(c["group"]) % len(GROUP_COLOURS)]
         ax.add_patch(Rectangle((c["start"], cassette_y - 0.3), width, 0.6, facecolor=colour, edgecolor="black", linewidth=0.6, zorder=2))
         # Unit subtypes: a mixture shades each unit by subtype; a composite
         # shades its sub-units (approximated as equal parts of each unit)
@@ -226,8 +226,8 @@ def plot_architecture(doc, path, region=None):
             if inside(start, end):
                 ax.add_patch(Rectangle((start, y - 0.22), max(end - start + 1, view / 400), 0.44, facecolor="#d62728", linewidth=0))
 
-    shown = {c["family"] for c in cassettes}
-    handles = [Patch(facecolor=FAMILY_COLOURS[i % len(FAMILY_COLOURS)], edgecolor="black", label=f"ELM cassette family {f}") for i, f in enumerate(families) if f in shown]
+    shown = {c["group"] for c in cassettes}
+    handles = [Patch(facecolor=GROUP_COLOURS[i % len(GROUP_COLOURS)], edgecolor="black", label=f"ELM cassette group {f}") for i, f in enumerate(groups) if f in shown]
     handles += [
         Patch(facecolor="white", edgecolor="#555555", linestyle="--", label="plain repeat (no ELM in phase)"),
         Patch(facecolor="#dddddd", hatch="///", edgecolor="#777777", label="structured repeat"),

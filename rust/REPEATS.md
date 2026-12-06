@@ -227,7 +227,7 @@ residues beat the composition correction, so the periodogram reports it
 2-3, or with one residue making up half of it, is therefore reported as a
 **low-complexity tract** (e.g. `polyQ15 144-158`, `GP-rich24`), trimmed to
 its main residues and shown on its own schematic track. It gets no
-alignment, families or subtypes. On the ELM proteins this removed 272 of
+alignment, groups or subtypes. On the ELM proteins this removed 272 of
 630 regions, mostly GP-rich, polyQ, polyP and polyA tracts, and left 358
 cassettes. Of those, 82 have a motif periodic in the unit, and 62 of the 82
 also carry exceptions (degenerate, unit-variant or one-off motifs).
@@ -235,7 +235,7 @@ also carry exceptions (degenerate, unit-variant or one-off motifs).
 ## Minimal criterion: an ELM class in phase with the unit
 
 Repeats are of interest as carriers of motifs. A repeat is an **ELM
-cassette**, which gets the full analysis (motif table, cartoon, families,
+cassette**, which gets the full analysis (motif table, cartoon, groups,
 subtypes), only if it has at least two complete units (residues in at
 least 70% of the columns) and at least one ELM class in phase with the
 unit (periodic, degenerate or unit variant).
@@ -244,7 +244,7 @@ Every other repeat found outside folded domains is still reported, as a
 **plain repeat** (`r1`, `r2`, ...). It gets one line with its period, unit
 count and consensus, an `r` on the schematic, a dashed outline in the plot
 and the class `plain repeat` in the TSV and JSON. Plain repeats stay out of
-families and subtypes, and motif clusters say when they contain one ("landing
+groups and subtypes, and motif clusters say when they contain one ("landing
 strip containing plain repeat r2"). `--all-repeats` gives plain repeats the
 full analysis. The looser rule tried first, "ELM sites beyond chance", let
 in spurious cassettes, because a single match of a rare class is "beyond
@@ -267,7 +267,7 @@ example: its DPF repeat (`DPFQNDPPFKS`, 3 units) has too few units for any
 phase test, but sits in a 21-site AP2 strip. The
 commonest periodic classes are LIG_SH3_3 (17 cassettes), DOC_WW_Pin1_4
 (14), LIG_FHA_2 (12), MOD_ProDKin_1 and LIG_WD40_WDR5_VDV_2 (11 each).
-Interleaved families remain in SRRM2 (A B A) and a *P. falciparum* protein
+Interleaved groups remain in SRRM2 (A B A) and a *P. falciparum* protein
 (Q8I492, A B C D C A A). 10 cassettes have interleaved unit subtypes,
 including titin's PEVK cassettes, IWS1 and CCDC8. Nsp1's NxFG repeat,
 Pan1's TQPVQP repeat and Eps15R's DPF repeat are reported as plain repeats.
@@ -277,14 +277,16 @@ Pan1's TQPVQP repeat and Eps15R's DPF repeat are reported as plain repeats.
 Proteins often carry more than one cassette, of one unit or several,
 interleaved along the sequence. Three additions describe this:
 
-- **Families** (`cassettes::profile_similarity`). Each aligned cassette
+- **Groups** (`cassettes::profile_similarity`). Cassettes within one protein
+  that share a unit form a *group*; "family" is kept for relationships
+  between proteins. Each aligned cassette
   keeps its unit profile (residue frequencies per column). Two cassettes
   with periods within 25% are compared column by column at the best
   rotation of one unit against the other: the mean expected EDSSMat62 score
   between matched columns, less the score expected between background
   residues, scaled by each profile's score against itself (about 1 for the
-  same unit, 0 for unrelated ones). At 0.5 or more they are one family.
-  Families get letters in order of appearance and cassettes are labelled
+  same unit, 0 for unrelated ones). At 0.5 or more they are one group.
+  Groups get letters in order of appearance and cassettes are labelled
   A1, B1, A2, ...
 - **Unit subtypes** (`cassettes::unit_types`). A cassette's units are
   clustered into 2 or 3 subtypes (k-medoids on the fraction of identical
@@ -302,7 +304,7 @@ interleaved along the sequence. Three additions describe this:
     adjacent sub-cassettes, e.g. huntingtin's polyQ then polyP;
   - **irregular, interleaved** (aaababaabb): subtypes mixed through the
     cassette. These are drawn as their own track and their subtypes are
-    compared with the protein's *other* families: "B1 subtype a resembles
+    compared with the protein's *other* groups: "B1 subtype a resembles
     A1" says that a kind of unit from one cassette also turns up inside
     another.
 - **Composite units already found by the periodogram**
@@ -325,21 +327,21 @@ The report starts each protein with an end-to-end schematic, one column per
       LIG_AP2al ..................................*-**-*----*-*------------------------*-*-**-* ...
       LIG_Arc_N ..................***-*****............................................... ...
       N -79- [A1 80-132 p7x8] -21- [B1 154-223 p11x7] -25- [A2 249-287 p7x7] -29- [B2 317-377 p11x6] -86- C
-      Family A: A1 (80-132), A2 (249-287); period 7/7; unit similarity 0.93-0.93
-      Family B: B1 (154-223), B2 (317-377); period 11/11; unit similarity 0.95-0.95
-      Order: A B A B (interleaved families)
+      Group A: A1 (80-132), A2 (249-287); period 7/7; unit similarity 0.93-0.93
+      Group B: B1 (154-223), B2 (317-377); period 11/11; unit similarity 0.95-0.95
+      Order: A B A B (interleaved groups)
 
-The tracks are disorder (`~` disordered, `=` ordered), cassettes by family
+The tracks are disorder (`~` disordered, `=` ordered), cassettes by group
 letter (`#` a structured repeat, not analysed), unit subtypes (`a`/`b`/`c`,
 for mixed and composite cassettes), coiled coils (`h`), and the
 strongest cluster of up to six ELM classes (`*` site, `-` cluster span).
 Next comes a linear summary of cassettes and linker lengths, with composite
-units marked (`p14x7 = 2x7 ab`). The family listing gives members and
-similarities, and the order line classifies the arrangement: one family in
-separate blocks, distinct families in sequence, or interleaved families (a
-family recurs after another's cassette). With `--json DIR`, each protein
+units marked (`p14x7 = 2x7 ab`). The group listing gives members and
+similarities, and the order line classifies the arrangement: one group in
+separate blocks, distinct groups in sequence, or interleaved groups (a
+group recurs after another's cassette). With `--json DIR`, each protein
 also gets `NAME_architecture.json` (disorder per residue, cassettes with
-units, families, composites, coiled coils, top clusters and their sites),
+units, groups, composites, coiled coils, top clusters and their sites),
 and `dev/plot-cassette.py` draws it as a figure (`--region START-END` to
 zoom), with subtype b and c units in lighter shades.
 
@@ -360,15 +362,15 @@ SYN3 shows one limit: unrelated alternating units (A is not a variant of
 B) are just a longer unit, and you can't tell otherwise from the sequence
 alone. SYN7 shows another: units of different lengths mixed irregularly
 have no single period, so the periodogram sees only fragments. Aligning
-units of more than one profile (one profile per family) would be the way to
+units of more than one profile (one profile per group) would be the way to
 handle it.
 
 On the 2,728 ELM instance proteins (1 min 50 s on 4 threads), 113 have more
-than one aligned cassette: 98 with distinct families in sequence, 10 with
-one family in separate blocks, and 5 with interleaved families. Some
+than one aligned cassette: 98 with distinct groups in sequence, 10 with
+one group in separate blocks, and 5 with interleaved groups. Some
 examples:
 
-- **SRRM2**: A A B B A C C D. Its SR/SP-rich family A cassettes
+- **SRRM2**: A A B B A C C D. Its SR/SP-rich group A cassettes
   (periods 9-12) flank two 19-residue B cassettes, and every cassette sits
   inside CDK, PKB and proline-directed kinase landing strips. B1 and B2 mix
   three unit subtypes.
