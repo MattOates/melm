@@ -85,6 +85,19 @@ pub struct ChargePattern {
     /// among the charged positions (Lyons et al.'s "charge scramble")
     pub sign_blocks_p: f64,
     pub sign_alternation_p: f64,
+    /// Benjamini-Hochberg q-values across all regions of a run, filled in
+    /// by the caller: charges clustered into blocks, and acidic and basic
+    /// blocks arranged non-randomly (the smaller sign-shuffle p, doubled)
+    pub blocks_q: f64,
+    pub arrangement_q: f64,
+}
+
+impl ChargePattern {
+    /// p-value for the acidic/basic arrangement: the smaller of the two
+    /// sign-shuffle tests, Bonferroni-corrected for the two
+    pub fn arrangement_p(&self) -> f64 {
+        (2.0 * self.sign_blocks_p.min(self.sign_alternation_p)).min(1.0)
+    }
 }
 
 impl ChargePattern {
@@ -105,8 +118,32 @@ impl ChargePattern {
     }
 }
 
-/// Charge patterning of seq[start..=end] (1-based) against `scrambles`
-/// scrambles of each kind
+/// Scrambles are drawn in batches of `first` (the first batch) growing
+/// tenfold up to `max`, stopping once ENOUGH of them match or beat the
+/// region: a p-value is resolved only as finely as it needs to be
+const ENOUGH: usize = 10;
+
+/// Count, over adaptive batches of draws, how often `draw` gives a value
+/// at least as extreme; returns (hits, draws)
+fn adaptive(first: usize, max: usize, mut draw: impl FnMut() -> bool) -> (usize, usize) {
+    let (mut hits, mut draws, mut target) = (0, 0, first.max(1));
+    loop {
+        while draws < target {
+            if draw() {
+                hits += 1;
+            }
+            draws += 1;
+        }
+        if hits >= ENOUGH || draws >= max {
+            return (hits, draws);
+        }
+        target = (target * 10).min(max);
+    }
+}
+
+/// Charge patterning of seq[start..=end] (1-based): `first` scrambles of
+/// each kind, more (up to `max`) while the region still looks extreme
+#[allow(clippy::too_many_arguments)]
 pub fn pattern(
     seq: &[u8],
     start: usize,
@@ -114,42 +151,46 @@ pub fn pattern(
     window: usize,
     threshold: f64,
     rng: &mut Rng,
-    scrambles: usize,
+    first: usize,
+    max: usize,
 ) -> ChargePattern {
     let q: Vec<i8> = seq[start - 1..end].iter().map(|&r| charge(r)).collect();
     let n = q.len().max(1) as f64;
     let fcr = q.iter().filter(|&&c| c != 0).count() as f64 / n;
     let ncpr = q.iter().map(|&c| c as f64).sum::<f64>() / n;
     let (n_blocks, alternations) = statistics(&q, window, threshold);
-    let p = |hits: usize| (hits + 1) as f64 / (scrambles + 1) as f64;
+    let p = |(hits, draws): (usize, usize)| (hits + 1) as f64 / (draws + 1) as f64;
     // Full scramble
     let mut shuffled = q.clone();
-    let (mut more_blocks, mut null_sum) = (0, 0usize);
-    for _ in 0..scrambles {
+    let mut null_sum = 0usize;
+    let full = adaptive(first, max, || {
         rng.shuffle(&mut shuffled);
         let (b, _) = statistics(&shuffled, window, threshold);
         null_sum += b;
-        if b >= n_blocks {
-            more_blocks += 1;
-        }
-    }
-    // Signs shuffled among the charged positions
+        b >= n_blocks
+    });
+    // Signs shuffled among the charged positions: blocks and sign changes
+    // from the same draws, until both are resolved
     let charged: Vec<usize> = (0..q.len()).filter(|&i| q[i] != 0).collect();
     let mut signs: Vec<i8> = charged.iter().map(|&i| q[i]).collect();
     let mut resigned = q.clone();
-    let (mut sign_more_blocks, mut sign_more_alternations) = (0, 0);
-    for _ in 0..scrambles {
-        rng.shuffle(&mut signs);
-        for (&i, &c) in charged.iter().zip(&signs) {
-            resigned[i] = c;
+    let (mut block_hits, mut alternation_hits, mut draws, mut target) =
+        (0usize, 0usize, 0usize, first.max(1));
+    loop {
+        while draws < target {
+            rng.shuffle(&mut signs);
+            for (&i, &c) in charged.iter().zip(&signs) {
+                resigned[i] = c;
+            }
+            let (b, a) = statistics(&resigned, window, threshold);
+            block_hits += usize::from(b >= n_blocks);
+            alternation_hits += usize::from(a >= alternations);
+            draws += 1;
         }
-        let (b, a) = statistics(&resigned, window, threshold);
-        if b >= n_blocks {
-            sign_more_blocks += 1;
+        if block_hits.min(alternation_hits) >= ENOUGH || draws >= max {
+            break;
         }
-        if a >= alternations {
-            sign_more_alternations += 1;
-        }
+        target = (target * 10).min(max);
     }
     ChargePattern {
         start,
@@ -158,10 +199,12 @@ pub fn pattern(
         ncpr,
         blocks: blocks(&q, window, threshold, start),
         alternations,
-        blocks_p: p(more_blocks),
-        blocks_null: null_sum as f64 / scrambles.max(1) as f64,
-        sign_blocks_p: p(sign_more_blocks),
-        sign_alternation_p: p(sign_more_alternations),
+        blocks_p: p(full),
+        blocks_null: null_sum as f64 / full.1.max(1) as f64,
+        sign_blocks_p: p((block_hits, draws)),
+        sign_alternation_p: p((alternation_hits, draws)),
+        blocks_q: f64::NAN,
+        arrangement_q: f64::NAN,
     }
 }
 
@@ -202,7 +245,7 @@ mod tests {
             seq.extend(if k % 2 == 0 { b"KKRKKRKK" } else { b"EEDEEDEE" });
         }
         seq.extend(neutral(&mut rng, 15));
-        let p = pattern(&seq, 1, seq.len(), 10, 0.5, &mut rng, 200);
+        let p = pattern(&seq, 1, seq.len(), 10, 0.5, &mut rng, 200, 20_000);
         assert_eq!(p.blocks.len(), 8, "{}", p.block_string());
         assert_eq!(p.alternations, 7);
         assert!(
@@ -212,7 +255,16 @@ mod tests {
         // The same residues scrambled: no pattern
         let mut scrambled = seq.clone();
         rng.shuffle(&mut scrambled);
-        let p = pattern(&scrambled, 1, scrambled.len(), 10, 0.5, &mut rng, 200);
+        let p = pattern(
+            &scrambled,
+            1,
+            scrambled.len(),
+            10,
+            0.5,
+            &mut rng,
+            200,
+            20_000,
+        );
         assert!(p.blocks_p > 0.01, "{p:?}");
     }
 }

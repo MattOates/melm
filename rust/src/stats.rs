@@ -280,6 +280,21 @@ pub fn windowed_complexity(residues: &[u8], window: usize) -> f64 {
 }
 
 /// Small, fast, seedable PRNG (SplitMix64) so results are reproducible
+/// Benjamini-Hochberg q-values: for each p-value, the smallest false
+/// discovery rate at which it would be called. Order is kept.
+pub fn benjamini_hochberg(p: &[f64]) -> Vec<f64> {
+    let m = p.len();
+    let mut order: Vec<usize> = (0..m).collect();
+    order.sort_by(|&a, &b| p[a].partial_cmp(&p[b]).unwrap());
+    let mut q = vec![1.0; m];
+    let mut running = 1.0f64;
+    for (rank, &i) in order.iter().enumerate().rev() {
+        running = running.min(p[i] * m as f64 / (rank + 1) as f64);
+        q[i] = running.min(1.0);
+    }
+    q
+}
+
 pub struct Rng(u64);
 
 impl Rng {
@@ -461,5 +476,16 @@ mod tests {
         // All P window: every shuffle matches
         let p = model.shuffle_pvalue(&mut cache, b"AAPPPPAA", 2..6, 99, &mut rng);
         assert!(close(p, 1.0));
+    }
+
+    #[test]
+    fn benjamini_hochberg_matches_hand_calculation() {
+        // Sorted p 0.01, 0.02, 0.03, 0.5 with m = 4: raw 0.04, 0.04, 0.04, 0.5
+        let q = benjamini_hochberg(&[0.5, 0.01, 0.03, 0.02]);
+        let expect = [0.5, 0.04, 0.04, 0.04];
+        for (a, b) in q.iter().zip(expect) {
+            assert!((a - b).abs() < 1e-12, "{q:?}");
+        }
+        assert!(benjamini_hochberg(&[]).is_empty());
     }
 }

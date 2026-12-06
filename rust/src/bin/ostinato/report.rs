@@ -298,7 +298,11 @@ const CHARGE_WINDOW: usize = 10;
 const CHARGE_BLOCK: f64 = 0.5;
 const CHARGE_MIN_REGION: usize = 50;
 const CHARGE_MIN_FCR: f64 = 0.1;
-const CHARGE_P: f64 = 0.01;
+/// Charge calls are made at this Benjamini-Hochberg false discovery rate
+/// over every disordered region tested in the run
+const CHARGE_Q: f64 = 0.05;
+/// Scrambles per test: 200 at first, up to this many while extreme
+const CHARGE_MAX_SCRAMBLES: usize = 1_000_000;
 const MIN_ARRAY_SITES: usize = 4;
 /// Sites of an array are close: median gap at most this
 const MAX_ARRAY_GAP: usize = 30;
@@ -756,6 +760,33 @@ pub fn run(args: Vec<String>) {
     });
     let mut reports = reports.into_inner().unwrap();
     reports.sort_by_key(|r| r.0);
+    // False discovery rate for the charge calls, over the whole run: one
+    // family for clustering, one for the acidic/basic arrangement
+    let (blocks_p, arrangement_p): (Vec<f64>, Vec<f64>) = reports
+        .iter()
+        .flat_map(|r| r.1.charge_patterns.iter())
+        .map(|p| (p.blocks_p, p.arrangement_p()))
+        .unzip();
+    let (blocks_q, arrangement_q) = (
+        stats::benjamini_hochberg(&blocks_p),
+        stats::benjamini_hochberg(&arrangement_p),
+    );
+    let mut k = 0;
+    for (_, r) in reports.iter_mut() {
+        for p in r.charge_patterns.iter_mut() {
+            p.blocks_q = blocks_q[k];
+            p.arrangement_q = arrangement_q[k];
+            k += 1;
+        }
+    }
+    if k > 0 {
+        let called = |q: &[f64]| q.iter().filter(|&&x| x <= CHARGE_Q).count();
+        eprintln!(
+            "Charge patterning: {k} disordered regions tested; at FDR {CHARGE_Q}: {} with charges clustered into blocks, {} with acidic/basic blocks arranged non-randomly",
+            called(&blocks_q),
+            called(&arrangement_q)
+        );
+    }
     for (_, r) in &reports {
         print!("{}", render(r));
     }
@@ -798,6 +829,16 @@ fn analyse(
         .nth(2)
         .unwrap_or(&record.id)
         .to_string();
+    // Isoforms share an entry name: keep their isoform number (A4_HUMAN-2)
+    // so report ids and output files stay unique
+    let name = match accession.rsplit_once('-') {
+        Some((_, isoform))
+            if !isoform.is_empty() && isoform.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            format!("{name}-{isoform}")
+        }
+        _ => name,
+    };
     let fallback = disorder::foldindex_disorder(seq);
     let dis = match imported.and_then(|m| {
         m.get(&record.id)
@@ -1422,7 +1463,16 @@ fn analyse(
     // Charge patterning: blocks and their alternation in each disordered
     // region, and periodic charge patterns
     for (a, b) in melm::charge::disordered_regions(&dis, CHARGE_MIN_REGION, 10) {
-        let p = melm::charge::pattern(seq, a, b, CHARGE_WINDOW, CHARGE_BLOCK, &mut array_rng, 200);
+        let p = melm::charge::pattern(
+            seq,
+            a,
+            b,
+            CHARGE_WINDOW,
+            CHARGE_BLOCK,
+            &mut array_rng,
+            200,
+            CHARGE_MAX_SCRAMBLES,
+        );
         if p.fcr >= CHARGE_MIN_FCR {
             report.charge_patterns.push(p);
         }
@@ -1652,11 +1702,7 @@ fn architecture(r: &ProteinReport) -> String {
     let charge_blocks: Vec<melm::charge::Block> = r
         .charge_patterns
         .iter()
-        .filter(|p| {
-            p.blocks_p <= CHARGE_P
-                || p.sign_blocks_p <= CHARGE_P
-                || p.sign_alternation_p <= CHARGE_P
-        })
+        .filter(|p| p.blocks_q <= CHARGE_Q || p.arrangement_q <= CHARGE_Q)
         .flat_map(|p| p.blocks.iter().copied())
         .collect();
     if !charge_blocks.is_empty() {
@@ -1995,6 +2041,9 @@ fn render(r: &ProteinReport) -> String {
         || !r.coiled_coils.is_empty()
         || !r.tracts.is_empty()
         || !r.arrays.is_empty()
+        || r.charge_patterns
+            .iter()
+            .any(|p| p.blocks_q <= CHARGE_Q || p.arrangement_q <= CHARGE_Q)
     {
         out += &architecture(r);
     }
@@ -2200,29 +2249,25 @@ fn render(r: &ProteinReport) -> String {
     let patterned: Vec<&melm::charge::ChargePattern> = r
         .charge_patterns
         .iter()
-        .filter(|p| {
-            p.blocks_p <= CHARGE_P
-                || p.sign_blocks_p <= CHARGE_P
-                || p.sign_alternation_p <= CHARGE_P
-        })
+        .filter(|p| p.blocks_q <= CHARGE_Q || p.arrangement_q <= CHARGE_Q)
         .collect();
     if !patterned.is_empty() || !r.charge_repeats.is_empty() {
         let _ = writeln!(
             out,
-            "\n--- Charge patterning (charge alphabet: + K/R, - D/E; against scrambles of each disordered region)"
+            "\n--- Charge patterning (charge alphabet: + K/R, - D/E; against scrambles of each disordered region; called at FDR {CHARGE_Q} over the run)"
         );
         for p in &patterned {
             let mut what = Vec::new();
-            if p.blocks_p <= CHARGE_P {
+            if p.blocks_q <= CHARGE_Q {
                 what.push("charges clustered into blocks");
             }
-            if p.sign_blocks_p <= CHARGE_P || p.sign_alternation_p <= CHARGE_P {
+            if p.arrangement_q <= CHARGE_Q {
                 what.push("acidic and basic blocks arranged non-randomly");
             }
             let _ = writeln!(
                 out,
-                "disordered {:>5}-{:<5} {}: {} blocks ({:.1} in scrambles, p {:.3}), {} sign changes; signs shuffled among charged positions: blocks p {:.3}, sign changes p {:.3}; FCR {:.2}, NCPR {:+.2}",
-                p.start, p.end, what.join("; "), p.blocks.len(), p.blocks_null, p.blocks_p, p.alternations, p.sign_blocks_p, p.sign_alternation_p, p.fcr, p.ncpr
+                "disordered {:>5}-{:<5} {}: {} blocks ({:.1} in scrambles, p {:.1e}, q {:.3}), {} sign changes; signs shuffled among charged positions: blocks p {:.1e}, sign changes p {:.1e} (q {:.3}); FCR {:.2}, NCPR {:+.2}",
+                p.start, p.end, what.join("; "), p.blocks.len(), p.blocks_null, p.blocks_p, p.blocks_q, p.alternations, p.sign_blocks_p, p.sign_alternation_p, p.arrangement_q, p.fcr, p.ncpr
             );
             let text = p.block_string();
             let shown: String = text.chars().take(160).collect();
@@ -2421,6 +2466,7 @@ fn architecture_json(r: &ProteinReport) -> serde_json::Value {
             "blocks": p.blocks.iter().map(|b| serde_json::json!({"sign": b.sign, "start": b.start, "end": b.end})).collect::<Vec<_>>(),
             "blocks_p": p.blocks_p, "blocks_null": p.blocks_null, "alternations": p.alternations,
             "sign_blocks_p": p.sign_blocks_p, "sign_alternation_p": p.sign_alternation_p,
+            "blocks_q": p.blocks_q, "arrangement_q": p.arrangement_q,
         })).collect::<Vec<_>>(),
         "charge_repeats": r.charge_repeats.iter().map(|(c, seq_rep)| serde_json::json!({
             "start": c.start, "end": c.end, "period": c.period, "z": c.max_z, "sequence_repeats": seq_rep,
@@ -2446,6 +2492,7 @@ fn write_json<'a>(
             || !r.coiled_coils.is_empty()
             || !r.tracts.is_empty()
             || !r.arrays.is_empty()
+            || !r.charge_patterns.is_empty()
         {
             std::fs::write(
                 format!("{dir}/{}_architecture.json", r.name),

@@ -415,8 +415,8 @@ least 10% charged):
   of that sign, and overlapping windows of the same sign merge. Their
   metric was the raw block count, which tracked partitioning best (r² 0.81
   over 12 regions).
-- **Two nulls, 200 draws each.** Raw block count rises with the fraction of
-  charged residues, so the count is tested twice:
+- **Two nulls.** Raw block count rises with the fraction of charged
+  residues, so the count is tested twice:
   - against full scrambles of the region (composition kept): are charges
     clustered into blocks beyond chance?
   - against their "charge scramble", signs shuffled among the charged
@@ -428,8 +428,17 @@ least 10% charged):
   from block shuffles. Regions not mostly covered by a sequence repeat or
   tract are "the charge pattern repeats, the sequence does not".
 
-Results are in a report section, a `charge` track of +/- blocks on the
-schematic and the architecture JSON.
+- **Adaptive scrambles and FDR.** Each test starts with 200 scrambles and
+  draws tenfold more (up to 1,000,000) while fewer than 10 match or beat
+  the region, so small p-values are resolved only where needed. The run
+  time is unchanged on the ELM set. Calls are made at a Benjamini-Hochberg
+  false discovery rate of 0.05 over every disordered region tested in the
+  run, separately for:
+  - clustering (full scramble);
+  - arrangement (the smaller of the two sign-shuffle p-values, doubled).
+
+Results are in a report section (with p and q), a `charge` track of +/-
+blocks on the schematic and the architecture JSON.
 
 **Lyons et al.'s proteins** (+ partitioned into MED1 condensates, -
 did not):
@@ -462,15 +471,36 @@ What this shows:
 FoldIndex splits MED1's disordered region at 1247-1261. Imported disorder
 scores would keep the region whole.
 
-On the 2,728 ELM proteins (3,884 disordered regions tested):
+The table's p-values come from the first version (200 scrambles, before
+FDR). With adaptive scrambles, CTR9 (clustering p 5e-4, sign changes
+5e-5) and SPT6 (1.2e-3, 5e-5) are the two regions of the 40 in this panel
+called at FDR 0.05.
 
-- **Charges clustered into blocks** at p ≤ 0.01: 86 regions.
-- **Acidic and basic arrangement non-random**: 80 regions, about 39 of
-  them expected by chance at this threshold, so roughly half are real.
-  Examples are AKAP12 (15 blocks, 8 sign changes), SETD1A, ARID4A, Pan1,
-  Fun30 and Msh6.
-- **Periodic charge patterns**: 134 regions, 22 of them where the sequence
-  does not repeat.
+On the 2,728 ELM proteins, 6,535 disordered regions are tested. At FDR
+0.05:
+
+- **Charges clustered into blocks**: 16 regions, e.g.:
+  - LRP1 3340-3790: 11 blocks against 3.5, all acidic;
+  - Sld2;
+  - CDCA2;
+  - NRG2;
+  - the Cav1.3 (CAC1D) II-III loop in human and rat;
+  - a juxtamembrane stretch of DCC conserved in human, rat and mouse.
+- **Acidic and basic blocks arranged non-randomly**: 4 regions, all also
+  clustered: Piccolo 3338-3444 (6 blocks, 4 sign changes), rat Cav1.3, a
+  calicivirus protein and a *Drosophila* protein.
+
+The uncorrected p ≤ 0.01 counts (86 and 80) were mostly what chance
+gives over thousands of regions. Without the FDR correction they over-call
+several-fold.
+
+- **Periodic charge patterns**: 134 regions, 22 where the sequence does
+  not repeat. These are called by the periodogram threshold (99.9th
+  percentile of block-shuffle z), not by FDR.
+
+Isoforms share an entry name, so their reports and files now carry the
+isoform number (`A4_HUMAN-2`). Before this they overwrote each other's
+JSON.
 
 ## Low-complexity tracts are not cassettes
 
