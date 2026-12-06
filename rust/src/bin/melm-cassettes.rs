@@ -24,7 +24,7 @@
 //!    sites.
 
 use melm::assign::{Assigner, Filters, Regions};
-use melm::cassettes::{self, AlignSettings, MotifInCassette, MotifKind, SubUnits, SuperUnit};
+use melm::cassettes::{self, AlignSettings, MotifInCassette, MotifKind, UnitTypes};
 use melm::clusters::{best_cluster, sites, Cluster, Site};
 use melm::library::{default_library_path, Library};
 use melm::repeats::{self, block_shuffle, periodogram, Matrix, Settings};
@@ -155,8 +155,30 @@ struct CassetteReport {
     cartoon: String,
     /// Family letter and occurrence, e.g. A2 for the second cassette of family A
     label: String,
-    superunit: Option<SuperUnit>,
-    subunits: Option<SubUnits>,
+    /// The unit is made of sub-units in a regular pattern of subtypes
+    composite: Option<Composite>,
+    /// Unit subtypes (significant or not), in an irregular order if `composite` is None
+    types: Option<UnitTypes>,
+}
+
+/// A unit made of `parts` sub-units of `sub_period` with regular subtypes
+struct Composite {
+    sub_period: usize,
+    parts: usize,
+    pattern: String,
+    p: f64,
+    /// How it was found: the cassette grown from the sub-period, or the
+    /// periodogram's period realigned at a fraction
+    grown: bool,
+}
+
+impl CassetteReport {
+    /// Significant subtypes in an irregular order (AAABABAABB)
+    fn mixed(&self) -> Option<&UnitTypes> {
+        self.types
+            .as_ref()
+            .filter(|t| t.p <= SUBTYPE_P && t.regular.is_none() && self.composite.is_none())
+    }
 }
 
 struct CoiledCoilReport {
@@ -193,6 +215,36 @@ struct ProteinReport {
     disorder_track: Vec<f64>,
     /// Profile similarity between aligned cassettes (indices into cassettes)
     similarities: Vec<(usize, usize, f64)>,
+    /// A subtype of a mixed cassette like another cassette: (cassette,
+    /// subtype, other cassette, similarity)
+    subtype_matches: Vec<(usize, usize, usize, f64)>,
+}
+
+/// How a mixture's subtypes are arranged: in contiguous blocks (a run per
+/// subtype, give or take one, like adjacent sub-cassettes) or interleaved
+fn arrangement(pattern: &str) -> &'static str {
+    let letters: Vec<char> = pattern.chars().filter(|&c| c != '.').collect();
+    let runs = 1 + letters.windows(2).filter(|w| w[0] != w[1]).count();
+    let types = {
+        let mut t = letters.clone();
+        t.sort_unstable();
+        t.dedup();
+        t.len()
+    };
+    if runs <= types + 1 {
+        "in blocks"
+    } else {
+        "interleaved"
+    }
+}
+
+/// A pattern of unit subtypes, shortened for display
+fn short(pattern: &str) -> String {
+    if pattern.len() > 24 {
+        format!("{}...", &pattern[..24])
+    } else {
+        pattern.to_string()
+    }
 }
 
 fn main() {
@@ -365,6 +417,7 @@ fn analyse(
         coclusters: Vec::new(),
         disorder_track: Vec::new(),
         similarities: Vec::new(),
+        subtype_matches: Vec::new(),
     };
     if len == 0 {
         return report;
@@ -482,8 +535,8 @@ fn analyse(
             heptad_sites: Vec::new(),
             cartoon: String::new(),
             label: String::new(),
-            superunit: None,
-            subunits: None,
+            composite: None,
+            types: None,
         };
         if kind == CassetteKind::Structured && !o.include_ordered {
             report.cassettes.push(c);
@@ -492,13 +545,61 @@ fn analyse(
         if kind == CassetteKind::CoiledCoil {
             c.heptad_sites = heptad_sites(region.start, region.end, register);
         }
-        if let Some(alignment) = cassettes::align(
+        let aligned = cassettes::align(
             residues,
             region.start,
             region.period,
             matrix,
             &AlignSettings::default(),
-        ) {
+        )
+        .map(|alignment| {
+            // Units in a regular pattern of subtypes (abab): grow the
+            // cassette's unit to the pattern, since the variation between
+            // units is what's of interest
+            let types = cassettes::unit_types(&alignment, residues);
+            if let Some(t) = types.as_ref().filter(|t| t.p <= SUBTYPE_P) {
+                if let Some(m) = t.regular {
+                    if let Some(grown) = cassettes::align(
+                        residues,
+                        region.start,
+                        m * region.period,
+                        matrix,
+                        &AlignSettings::default(),
+                    ) {
+                        let composite = Composite {
+                            sub_period: region.period,
+                            parts: m,
+                            pattern: t.pattern.clone(),
+                            p: t.p,
+                            grown: true,
+                        };
+                        let types = cassettes::unit_types(&grown, residues);
+                        return (grown, Some(composite), types);
+                    }
+                }
+            }
+            // Or the periodogram's period may already be the composite
+            let composite = cassettes::sub_units(
+                residues,
+                region.start,
+                region.period,
+                matrix,
+                &AlignSettings::default(),
+            )
+            .filter(|s| s.alternation.p <= SUBTYPE_P)
+            .map(|s| Composite {
+                sub_period: s.sub_period,
+                parts: s.alternation.k,
+                pattern: s.alternation.pattern.clone(),
+                p: s.alternation.p,
+                grown: false,
+            });
+            (alignment, composite, types)
+        });
+        if let Some((alignment, composite, types)) = aligned {
+            c.period = alignment.period;
+            c.composite = composite;
+            c.types = types;
             let mut motifs = Vec::new();
             for (class, spans) in &site_spans {
                 let Some(m) = cassettes::motif_in_cassette(class, spans, &alignment) else {
@@ -537,14 +638,6 @@ fn analyse(
             let shown: Vec<MotifInCassette> = motifs.iter().map(|m| m.0.clone()).collect();
             c.cartoon = cassettes::cartoon(&alignment, seq, &shown, 40);
             c.motifs = motifs;
-            c.superunit = cassettes::unit_subtypes(&alignment, residues, matrix);
-            c.subunits = cassettes::sub_units(
-                residues,
-                region.start,
-                region.period,
-                matrix,
-                &AlignSettings::default(),
-            );
             c.alignment = Some(alignment);
         }
         report.cassettes.push(c);
@@ -764,6 +857,35 @@ fn assign_families(report: &mut ProteinReport, matrix: &Matrix) {
             }
         }
     }
+    // Subtypes of mixed cassettes compared with the other cassettes
+    for &i in &aligned {
+        let Some(t) = report.cassettes[i].mixed() else {
+            continue;
+        };
+        for (k, profile) in t.profiles.iter().enumerate() {
+            for &j in aligned.iter().filter(|&&j| j != i) {
+                // Only other families: within its own family a subtype is
+                // like the other cassettes by construction
+                if root(&mut family, i) == root(&mut family, j) {
+                    continue;
+                }
+                let b = &report.cassettes[j];
+                let ratio =
+                    profile.len().max(b.period) as f64 / profile.len().min(b.period).max(1) as f64;
+                if ratio > 1.25 {
+                    continue;
+                }
+                let sim = cassettes::profile_similarity(
+                    profile,
+                    &b.alignment.as_ref().unwrap().profile,
+                    matrix,
+                );
+                if sim >= FAMILY_SIMILARITY {
+                    report.subtype_matches.push((i, k, j, sim));
+                }
+            }
+        }
+    }
     let mut letters: HashMap<usize, (char, usize)> = HashMap::new();
     for &i in &aligned {
         let r = root(&mut family, i);
@@ -844,6 +966,44 @@ fn architecture(r: &ProteinReport) -> String {
                 })
         })
     );
+    // Unit subtypes along mixed and composite cassettes: residue ranges
+    // with their subtype letter
+    let mut typed: Vec<(usize, usize, char)> = Vec::new();
+    for c in &r.cassettes {
+        let Some(a) = &c.alignment else { continue };
+        if let Some(t) = c.mixed() {
+            for (u, l) in a.units.iter().zip(t.pattern.chars()) {
+                typed.push((u.start, u.end, l));
+            }
+        } else if let Some(k) = &c.composite {
+            // Sub-units approximated by equal parts of each unit
+            let mut letters = k.pattern.chars();
+            for u in &a.units {
+                let len = u.end - u.start + 1;
+                for part in 0..k.parts {
+                    let Some(l) = letters.next() else { break };
+                    let from = u.start + part * len / k.parts;
+                    let to = u.start + (part + 1) * len / k.parts - 1;
+                    typed.push((from, to.max(from), l));
+                }
+            }
+        }
+    }
+    if !typed.is_empty() {
+        let _ = writeln!(
+            out,
+            "  {:<10}{}",
+            "subtypes",
+            track(&|from, to| {
+                // The subtype covering most of the cell
+                typed
+                    .iter()
+                    .filter(|t| t.0 <= to && from <= t.1)
+                    .max_by_key(|t| t.1.min(to) + 1 - t.0.max(from))
+                    .map(|t| t.2)
+            })
+        );
+    }
     if !r.coiled_coils.is_empty() {
         let _ = writeln!(
             out,
@@ -881,7 +1041,7 @@ fn architecture(r: &ProteinReport) -> String {
             })
         );
     }
-    let legend = "  disorder ~ disordered, = ordered; cassettes by family letter, # structured repeat (not analysed); coils h; clusters * site, - cluster span";
+    let legend = "  disorder ~ disordered, = ordered; cassettes by family letter, # structured repeat (not analysed); unit subtypes a/b/c; coils h; clusters * site, - cluster span";
     let _ = writeln!(out, "{legend}");
 
     // Linear order: N-term, cassettes and linkers, C-term
@@ -898,22 +1058,19 @@ fn architecture(r: &ProteinReport) -> String {
             |a| a.units.len().to_string(),
         );
         let name = if c.label.is_empty() { "#" } else { &c.label };
-        let sub = c
-            .superunit
-            .as_ref()
-            .filter(|s| s.p <= SUBTYPE_P)
-            .map_or(String::new(), |s| format!(" in {}s", &"abc"[..s.k]))
-            + &c.subunits
-                .as_ref()
-                .filter(|s| s.alternation.p <= SUBTYPE_P)
-                .map_or(String::new(), |s| {
-                    format!(
-                        " = {}x{} {}",
-                        s.alternation.k,
-                        s.sub_period,
-                        &"abc"[..s.alternation.k]
-                    )
-                });
+        let sub = c.composite.as_ref().map_or(String::new(), |k| {
+            format!(" = {}x{} {}", k.parts, k.sub_period, &"abc"[..k.parts])
+        }) + &c.mixed().map_or(String::new(), |t| {
+            format!(
+                " {} {}",
+                if arrangement(&t.pattern) == "in blocks" {
+                    "blocks"
+                } else {
+                    "mixed"
+                },
+                short(&t.pattern)
+            )
+        });
         let _ = write!(
             line,
             "[{name} {}-{} p{}x{units}{sub}]",
@@ -999,27 +1156,41 @@ fn architecture(r: &ProteinReport) -> String {
         let _ = writeln!(out, "  Order: {text} ({kind})");
     }
     for c in &labelled {
-        if let Some(s) = c.subunits.as_ref().filter(|s| s.alternation.p <= SUBTYPE_P) {
-            let _ = writeln!(
+        if let Some(k) = &c.composite {
+            let _ =
+                writeln!(
                 out,
-                "  {}'s unit of {} is {} alternating sub-units of {} (subtypes {})",
+                "  {}'s unit of {} is {} sub-units of {} with subtypes in a regular order ({}{})",
                 c.label,
                 c.period,
-                s.alternation.k,
-                s.sub_period,
-                &"abc"[..s.alternation.k]
+                k.parts,
+                k.sub_period,
+                short(&k.pattern),
+                if k.grown { ", grown from the sub-unit" } else { "" }
             );
         }
-        if let Some(s) = c.superunit.as_ref().filter(|s| s.p <= SUBTYPE_P) {
+        if let Some(t) = c.mixed() {
             let _ = writeln!(
                 out,
-                "  {} units alternate in a super-unit of {} ({}), so the true repeat may be {} residues",
+                "  {} mixes {} unit subtypes {}: {} (silhouette {:.2}, p {:.3})",
                 c.label,
-                s.k,
-                &s.pattern[..s.pattern.len().min(12)],
-                s.k * c.period
+                t.types,
+                arrangement(&t.pattern),
+                short(&t.pattern),
+                t.silhouette,
+                t.p
             );
         }
+    }
+    for m in &r.subtype_matches {
+        let _ = writeln!(
+            out,
+            "  {} subtype {} resembles {} (unit similarity {:.2})",
+            r.cassettes[m.0].label,
+            (b'a' + m.1 as u8) as char,
+            r.cassettes[m.2].label,
+            m.3
+        );
     }
     out
 }
@@ -1070,23 +1241,37 @@ fn render(r: &ProteinReport) -> String {
             "\n--- Cassette {} [{}] {}-{}: {}, period {} (z {:.1}), {} units, {:.0}% predicted disordered, complexity {:.2}, heptad score {:.2}",
             c.id, c.label, c.start, c.end, c.kind.label(), c.period, c.max_z, a.units.len(), c.disorder * 100.0, c.complexity, c.heptad
         );
-        if let Some(su) = c.subunits.as_ref().filter(|s| s.alternation.p <= SUBTYPE_P) {
-            let a = &su.alternation;
+        if let Some(k) = &c.composite {
             let _ = writeln!(
                 out,
-                "Composite unit: {} sub-units of period {} alternating {}... (score between sub-units 1/{} apart {:.2}/{:.2}, composition {:.2}, p {:.3})",
-                a.k, su.sub_period, &a.pattern[..a.pattern.len().min(12)], a.k, a.scores[0], a.scores[a.k - 1], a.baseline, a.p
+                "Composite unit: {} sub-units of period {}, subtypes {} (p {:.3}){}",
+                k.parts,
+                k.sub_period,
+                short(&k.pattern),
+                k.p,
+                if k.grown {
+                    "; cassette grown from the sub-unit"
+                } else {
+                    ""
+                }
             );
         }
-        if let Some(su) = &c.superunit {
+        if let Some(t) = &c.types {
             let _ = writeln!(
                 out,
-                "Unit subtypes: score between units 1/2/3 apart {:.2}/{:.2}/{:.2}; lag {} gains {:.2} (p {:.3}){}",
-                su.scores[0], su.scores[1], su.scores[2], su.k, su.gain, su.p,
-                if su.p <= SUBTYPE_P {
-                    format!(": units alternate {}...", &su.pattern[..su.pattern.len().min(12)])
+                "Unit subtypes: {} types, {} (silhouette {:.2}, p {:.3}){}",
+                t.types,
+                short(&t.pattern),
+                t.silhouette,
+                t.p,
+                if t.p > SUBTYPE_P {
+                    ": not significant"
+                } else if t.regular.is_some() {
+                    ": regular"
+                } else if arrangement(&t.pattern) == "in blocks" {
+                    ": irregular, in blocks"
                 } else {
-                    ": no alternation".to_string()
+                    ": irregular, interleaved"
                 }
             );
         }
@@ -1326,22 +1511,18 @@ fn architecture_json(r: &ProteinReport) -> serde_json::Value {
         .cassettes
         .iter()
         .map(|c| {
-            let composite = c
-                .subunits
-                .as_ref()
-                .filter(|s| s.alternation.p <= SUBTYPE_P)
-                .map(|s| serde_json::json!({"sub_period": s.sub_period, "parts": s.alternation.k, "p": s.alternation.p}));
-            let alternation = c
-                .superunit
-                .as_ref()
-                .filter(|s| s.p <= SUBTYPE_P)
-                .map(|s| serde_json::json!({"k": s.k, "p": s.p, "pattern": s.pattern}));
+            let composite = c.composite.as_ref().map(|k| {
+                serde_json::json!({"sub_period": k.sub_period, "parts": k.parts, "pattern": k.pattern, "p": k.p, "grown": k.grown})
+            });
+            let mixed = c
+                .mixed()
+                .map(|t| serde_json::json!({"types": t.types, "pattern": t.pattern, "p": t.p, "arrangement": arrangement(&t.pattern)}));
             serde_json::json!({
                 "id": c.id, "label": c.label, "family": if c.label.is_empty() { None } else { Some(family_of(&c.label).to_string()) },
                 "start": c.start, "end": c.end, "period": c.period, "z": c.max_z, "kind": c.kind.label(),
                 "units": c.alignment.as_ref().map(|a| a.units.iter().map(|u| [u.start, u.end]).collect::<Vec<_>>()),
                 "periodic_motifs": c.motifs.iter().filter(|m| m.0.kind == MotifKind::Periodic).map(|m| m.0.class.clone()).collect::<Vec<_>>(),
-                "composite": composite, "alternation": alternation,
+                "composite": composite, "mixed": mixed,
             })
         })
         .collect();

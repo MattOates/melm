@@ -937,6 +937,227 @@ pub fn sub_units(
         .min_by(|x, y| x.alternation.p.partial_cmp(&y.alternation.p).unwrap())
 }
 
+/// Residue index per unit and column (None where the unit has a gap)
+fn unit_grid(alignment: &Alignment, residues: &[u8]) -> Vec<Vec<Option<usize>>> {
+    let mut grid = vec![vec![None; alignment.period]; alignment.units.len()];
+    for (pl, &r) in alignment.places.iter().zip(residues) {
+        if !pl.inserted {
+            grid[pl.unit][pl.column] = index(r);
+        }
+    }
+    grid
+}
+
+/// Subtypes of the units of one cassette, found by clustering the units
+#[derive(Debug, Clone)]
+pub struct UnitTypes {
+    /// Subtype of each unit, a, b, c in order of first appearance ('.' for
+    /// partial units, left out)
+    pub pattern: String,
+    pub types: usize,
+    /// Mean silhouette of the clustering, and the chance of one as good when
+    /// residues are shuffled among units within each column
+    pub silhouette: f64,
+    pub p: f64,
+    /// Units per repeat of the pattern, if the subtypes follow a regular
+    /// order (abab: 2); None for an irregular mixture
+    pub regular: Option<usize>,
+    /// Residue frequencies per column for each subtype
+    pub profiles: Vec<Vec<[f64; 20]>>,
+}
+
+/// k-medoids clustering of units by distance, best of several starts by
+/// silhouette
+fn cluster_units(d: &[Vec<f64>], k: usize, rng: &mut Rng, starts: usize) -> (Vec<usize>, f64) {
+    let n = d.len();
+    let mut best = (vec![0; n], 0.0);
+    for _ in 0..starts {
+        let mut medoids: Vec<usize> = Vec::new();
+        while medoids.len() < k {
+            let m = rng.below(n);
+            if !medoids.contains(&m) {
+                medoids.push(m);
+            }
+        }
+        let mut label = vec![0; n];
+        for _ in 0..20 {
+            for (i, l) in label.iter_mut().enumerate() {
+                *l = (0..k)
+                    .min_by(|&a, &b| d[i][medoids[a]].partial_cmp(&d[i][medoids[b]]).unwrap())
+                    .unwrap();
+            }
+            let mut changed = false;
+            for (g, medoid) in medoids.iter_mut().enumerate() {
+                let members: Vec<usize> = (0..n).filter(|&i| label[i] == g).collect();
+                if let Some(&m) = members.iter().min_by(|&&a, &&b| {
+                    let cost = |x: usize| members.iter().map(|&y| d[x][y]).sum::<f64>();
+                    cost(a).partial_cmp(&cost(b)).unwrap()
+                }) {
+                    changed |= m != *medoid;
+                    *medoid = m;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        let s = silhouette(d, &label, k);
+        if s > best.1 {
+            best = (label, s);
+        }
+    }
+    best
+}
+
+/// Mean silhouette of a clustering (0 if any group has fewer than 2 units)
+fn silhouette(d: &[Vec<f64>], label: &[usize], k: usize) -> f64 {
+    let n = d.len();
+    let sizes: Vec<usize> = (0..k)
+        .map(|g| label.iter().filter(|&&l| l == g).count())
+        .collect();
+    if sizes.iter().any(|&s| s < 2) {
+        return 0.0;
+    }
+    (0..n)
+        .map(|i| {
+            let mut sum = vec![0.0; k];
+            for j in 0..n {
+                if j != i {
+                    sum[label[j]] += d[i][j];
+                }
+            }
+            let own = sum[label[i]] / (sizes[label[i]] - 1) as f64;
+            let other = (0..k)
+                .filter(|&g| g != label[i])
+                .map(|g| sum[g] / sizes[g] as f64)
+                .fold(f64::INFINITY, f64::min);
+            let m = own.max(other);
+            if m > 0.0 {
+                (other - own) / m
+            } else {
+                0.0
+            }
+        })
+        .sum::<f64>()
+        / n as f64
+}
+
+/// Best clustering of units into 2 or 3 subtypes: labels, number of
+/// subtypes and silhouette. Units are compared by the fraction of identical
+/// residues in the columns both fill.
+fn best_unit_clustering(grid: &[Vec<Option<usize>>], rng: &mut Rng) -> (Vec<usize>, usize, f64) {
+    let n = grid.len();
+    let distance = |x: &[Option<usize>], y: &[Option<usize>]| -> f64 {
+        let (mut same, mut m) = (0, 0);
+        for (a, b) in x.iter().zip(y) {
+            if let (Some(a), Some(b)) = (a, b) {
+                same += usize::from(a == b);
+                m += 1;
+            }
+        }
+        if m > 0 {
+            1.0 - same as f64 / m as f64
+        } else {
+            1.0
+        }
+    };
+    let d: Vec<Vec<f64>> = (0..n)
+        .map(|i| (0..n).map(|j| distance(&grid[i], &grid[j])).collect())
+        .collect();
+    let starts = if n > 100 { 4 } else { 10 };
+    (2..=3)
+        .filter(|&k| n >= 2 * k)
+        .map(|k| {
+            let (label, s) = cluster_units(&d, k, rng, starts);
+            (label, k, s)
+        })
+        .max_by(|a, b| a.2.partial_cmp(&b.2).unwrap())
+        .unwrap_or((vec![0; n], 1, 0.0))
+}
+
+/// Cluster a cassette's units into subtypes. Significance comes from
+/// shuffling residues among units within each column, which keeps every
+/// column's composition (the profile) but removes subtypes: residues that
+/// vary together across columns.
+pub fn unit_types(alignment: &Alignment, residues: &[u8]) -> Option<UnitTypes> {
+    // Partial units (often at a cassette's ends) are left out: they would
+    // otherwise form a "subtype" of their own
+    let full = unit_grid(alignment, residues);
+    let kept: Vec<usize> = (0..full.len())
+        .filter(|&u| {
+            full[u].iter().filter(|x| x.is_some()).count() as f64 >= 0.7 * alignment.period as f64
+        })
+        .collect();
+    let grid: Vec<Vec<Option<usize>>> = kept.iter().map(|&u| full[u].clone()).collect();
+    let n = grid.len();
+    if !(6..=300).contains(&n) {
+        return None;
+    }
+    let mut rng = Rng::new(0xC1A55 + n as u64);
+    let (label, k, observed) = best_unit_clustering(&grid, &mut rng);
+    if k < 2 || observed <= 0.0 {
+        return None;
+    }
+    let trials = if n > 100 { 20 } else { 100 };
+    let mut hits = 0;
+    let mut shuffled = grid.clone();
+    for _ in 0..trials {
+        for c in 0..alignment.period {
+            let mut col: Vec<Option<usize>> = grid.iter().map(|u| u[c]).collect();
+            rng.shuffle(&mut col);
+            for (u, v) in shuffled.iter_mut().zip(col) {
+                u[c] = v;
+            }
+        }
+        if best_unit_clustering(&shuffled, &mut rng).2 >= observed {
+            hits += 1;
+        }
+    }
+    let p = (hits + 1) as f64 / (trials + 1) as f64;
+    // Letters in order of first appearance
+    let mut order: Vec<usize> = Vec::new();
+    for &l in &label {
+        if !order.contains(&l) {
+            order.push(l);
+        }
+    }
+    let letters: Vec<usize> = label
+        .iter()
+        .map(|l| order.iter().position(|o| o == l).unwrap())
+        .collect();
+    let mut pattern = vec!['.'; full.len()];
+    for (&u, &l) in kept.iter().zip(&letters) {
+        pattern[u] = (b'a' + l as u8) as char;
+    }
+    let pattern: String = pattern.into_iter().collect();
+    let regular = (2..=3).find(|&m| (0..n).all(|i| letters[i] == letters[i % m]));
+    let bg = global_composition();
+    let profiles = (0..k)
+        .map(|t| {
+            (0..alignment.period)
+                .map(|c| {
+                    let mut f = [0.0; 20];
+                    for (u, &l) in grid.iter().zip(&letters) {
+                        if let (true, Some(a)) = (l == t, u[c]) {
+                            f[a] += 1.0;
+                        }
+                    }
+                    let total = f.iter().sum::<f64>() + 1.0;
+                    std::array::from_fn(|a| (f[a] + bg[a]) / total)
+                })
+                .collect()
+        })
+        .collect();
+    Some(UnitTypes {
+        pattern,
+        types: k,
+        silhouette: observed,
+        p,
+        regular,
+        profiles,
+    })
+}
+
 /// Units that differ in a repeating pattern: unit i is more like unit i+k
 /// than its neighbour, as in a cassette of alternating subtypes
 #[derive(Debug, Clone)]
@@ -960,16 +1181,10 @@ pub struct SuperUnit {
 /// and the gain is tested against shuffles of the unit order.
 pub fn unit_subtypes(alignment: &Alignment, residues: &[u8], matrix: &Matrix) -> Option<SuperUnit> {
     let n = alignment.units.len();
-    let period = alignment.period;
     if n < 6 {
         return None;
     }
-    let mut grid = vec![vec![None; period]; n];
-    for (pl, &r) in alignment.places.iter().zip(residues) {
-        if !pl.inserted {
-            grid[pl.unit][pl.column] = index(r);
-        }
-    }
+    let grid = unit_grid(alignment, residues);
     let pair = |x: &[Option<usize>], y: &[Option<usize>]| -> Option<f64> {
         let (mut s, mut m) = (0.0, 0);
         for (a, b) in x.iter().zip(y) {
@@ -1222,5 +1437,35 @@ mod tests {
         let seq: String = (0..12).map(|_| mutate("YSPTSPS", &mut rng, 10)).collect();
         let a = align(seq.as_bytes(), 1, 7, &m, &s).unwrap();
         assert!(unit_subtypes(&a, seq.as_bytes(), &m).map_or(true, |u| u.p > 0.01));
+    }
+
+    #[test]
+    fn irregular_unit_subtypes_are_found() {
+        let m = Matrix::edssmat62();
+        let s = AlignSettings::default();
+        let mut rng = Rng::new(9);
+        let order = "aaababaabbabbaab";
+        let seq: String = order
+            .chars()
+            .map(|t| mutate(if t == 'a' { "YSPTSPS" } else { "YKPEKPE" }, &mut rng, 5))
+            .collect();
+        let a = align(seq.as_bytes(), 1, 7, &m, &s).unwrap();
+        let t = unit_types(&a, seq.as_bytes()).expect("subtypes");
+        assert_eq!(t.types, 2, "{t:?}");
+        assert!(t.p <= 0.01 && t.regular.is_none(), "{t:?}");
+        // Same partition as built, up to naming and partial end units
+        let found: Vec<char> = t.pattern.chars().collect();
+        let built: Vec<char> = order.chars().collect();
+        let agree = found
+            .iter()
+            .zip(&built)
+            .filter(|(f, b)| **f != '.' && (**f == 'a') == (**b == 'a'))
+            .count();
+        let disagree = found.iter().zip(&built).filter(|(f, _)| **f != '.').count() - agree;
+        assert!(agree.min(disagree) <= 1, "{} vs {}", t.pattern, order);
+        // Uniform units: no significant subtypes
+        let seq: String = (0..16).map(|_| mutate("YSPTSPS", &mut rng, 10)).collect();
+        let a = align(seq.as_bytes(), 1, 7, &m, &s).unwrap();
+        assert!(unit_types(&a, seq.as_bytes()).map_or(true, |t| t.p > 0.01));
     }
 }

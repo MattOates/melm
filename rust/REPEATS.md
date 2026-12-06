@@ -231,19 +231,33 @@ interleaved along the sequence. Three additions describe this:
   same unit, 0 for unrelated ones). At 0.5 or more they are one family.
   Families get letters in order of appearance and cassettes are labelled
   A1, B1, A2, ...
-- **Unit subtypes** (`cassettes::unit_subtypes`). Within a cassette, units
-  are compared residue by residue over shared aligned columns at 1, 2 and 3
-  units apart. If units 2 or 3 apart are more alike than neighbours beyond
-  200 shuffles of the unit order (p ≤ 0.01), units alternate between
-  subtypes (abab, abcabc).
-- **Composite units** (`cassettes::sub_units`). The periodogram usually
-  finds the longest repeating unit, so alternating subtypes of a 7 residue
-  unit are reported as one period of 14. Each cassette is realigned at half
-  and a third of its period and the subtype test rerun. It counts as a
-  composite only if the sub-units alternate *and* neighbours are alike
-  beyond what the composition explains (score between neighbouring
-  sub-units at least a quarter of the way from the composition baseline to
-  the score between same-subtype sub-units). Otherwise any unit cut in half
+- **Unit subtypes** (`cassettes::unit_types`). A cassette's units are
+  clustered into 2 or 3 subtypes (k-medoids on the fraction of identical
+  residues in shared aligned columns, best mean silhouette). Partial units,
+  filling under 70% of the columns and usually at the ends, are left out
+  (`.` in the pattern). The null shuffles residues among units within each
+  column: every column keeps its composition, so the profile is unchanged,
+  but residues that vary together across columns (which is what subtypes
+  are) are broken up. Subtypes count at p ≤ 0.01 (100 shuffles), and the
+  order of the units is then read as follows:
+  - **regular** (abab, abcabc): the cassette is *grown* to the longer unit
+    and realigned, and reported as a composite (`p14 = 2x7 ab`), so the
+    unit described is the one that carries the variation;
+  - **irregular, in blocks** (aaaabbbbcccc: about one run per subtype):
+    adjacent sub-cassettes, e.g. huntingtin's polyQ then polyP;
+  - **irregular, interleaved** (aaababaabb): subtypes mixed through the
+    cassette. These are drawn as their own track and their subtypes are
+    compared with the protein's *other* families: "B1 subtype a resembles
+    A1" says that a kind of unit from one cassette also turns up inside
+    another.
+- **Composite units already found by the periodogram**
+  (`cassettes::sub_units`). Growing from p to 2p needs evidence, because a
+  repeat of p is just as periodic at 2p, 3p, ... (preferring the longest
+  harmonic gave CTD period 63 and Nsp1 114). When the periodogram has
+  already chosen the longer unit (alternating subtypes of 7 found as period
+  14), the cassette is realigned at half and a third of its period and the
+  sub-units are tested for alternating subtypes that are also alike beyond
+  their composition. Without that second condition, any unit cut in half
   would "alternate".
 
 The report starts each protein with an end-to-end schematic, one column per
@@ -261,7 +275,8 @@ The report starts each protein with an end-to-end schematic, one column per
       Order: A B A B (interleaved families)
 
 The tracks are disorder (`~` disordered, `=` ordered), cassettes by family
-letter (`#` a structured repeat, not analysed), coiled coils (`h`), and the
+letter (`#` a structured repeat, not analysed), unit subtypes (`a`/`b`/`c`,
+for mixed and composite cassettes), coiled coils (`h`), and the
 strongest cluster of up to six ELM classes (`*` site, `-` cluster span).
 Next comes a linear summary of cassettes and linker lengths, with composite
 units marked (`p14x7 = 2x7 ab`). The family listing gives members and
@@ -270,7 +285,8 @@ separate blocks, distinct families in sequence, or interleaved families (a
 family recurs after another's cassette). With `--json DIR`, each protein
 also gets `NAME_architecture.json` (disorder per residue, cassettes with
 units, families, composites, coiled coils, top clusters and their sites),
-and `dev/plot-cassette.py` draws it as a figure.
+and `dev/plot-cassette.py` draws it as a figure (`--region START-END` to
+zoom), with subtype b and c units in lighter shades.
 
 Synthetic tests (`melm-cassettes --threshold 4.8`, 10% substitutions, random
 disordered-like filler):
@@ -282,11 +298,37 @@ disordered-like filler):
 | SYN3 | (A B) x 8, alternating units | one cassette of period 18 |
 | SYN4 | A B A adjacent, far A | A1 B1 A2 A3, interleaved |
 | SYN5 | (YSPTSPS YKPEKPE) x 6 | period 14, composite 2x7 ab |
+| SYN6 | YSPTSPS/YKPEKPE units as aaababaabbabba | period 7, interleaved subtypes, order recovered (shifted one unit by a partial end unit) |
+| SYN7 | A(7)/B(11) units as aaababaabbabba | partly: one period 18 cassette over part of it |
 
-SYN3 shows a limit: when the alternating units are unrelated (A is not a
-variant of B), the pair is just a longer unit, and nothing marks that its
-halves are themselves the units of other cassettes. Comparing parts of a
-unit with the protein's other families would catch that.
+SYN3 shows one limit: unrelated alternating units (A is not a variant of
+B) are just a longer unit, and you can't tell otherwise from the sequence
+alone. SYN7 shows another: units of different lengths mixed irregularly
+have no single period, so the periodogram sees only fragments. Aligning
+units of more than one profile (one profile per family) would be the way to
+handle it.
+
+On the 2,728 ELM instance proteins (1 min 50 s on 4 threads), 113 have more
+than one aligned cassette: 98 with distinct families in sequence, 10 with
+one family in separate blocks, and 5 with interleaved families. Some
+examples:
+
+- **SRRM2**: A A B B A C C D. Its SR/SP-rich family A cassettes
+  (periods 9-12) flank two 19-residue B cassettes, and every cassette sits
+  inside CDK, PKB and proline-directed kinase landing strips. B1 and B2 mix
+  three unit subtypes.
+- **Titin PEVK region** (10158-11686): four cassettes of 28-residue PEVK modules (consensus VVPKKPEVPPPKVPEVPKEVVPEKKVPV)
+  (C, similarity 0.76-0.89) with a 7-residue cassette (D) between the third
+  and fourth. C1 and C4 have interleaved subtypes (aaabaabbaa), across SH3
+  and TRAF3 site strips.
+- **Interleaved subtypes** turned up in 22 cassettes, for example p57Kip2's
+  PAPA region (AP and VA units), IWS1, EBNA1, ataxin-2, PacC and nucleolin.
+  A further 21 cassettes had subtypes in blocks, such as huntingtin's
+  N-terminus (the N17 helix, then polyQ, then polyP: three subtypes in three
+  runs).
+
+Very short periods (2-3) give coarse subtypes: a unit is just a residue
+pair.
 
 ## Next steps
 

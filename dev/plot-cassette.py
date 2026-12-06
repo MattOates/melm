@@ -110,73 +110,117 @@ def plot(doc, path):
 FAMILY_COLOURS = ["#4e79a7", "#f28e2b", "#59a14f", "#e15759", "#76b7b2", "#edc948", "#b07aa1", "#ff9da7", "#9c755f"]
 
 
-def plot_architecture(doc, path):
+def plot_architecture(doc, path, region=None):
     length = doc["length"]
-    clusters = doc["clusters"]
-    coil_y = -0.5
-    span = 2.9 - (coil_y - 0.5 - len(clusters))
-    height = 1.3 + 0.36 * span
+    lo, hi = region or (1, length)
+    hi = min(hi, length)
+    view = hi - lo + 1
+    inside = lambda start, end: start <= hi and lo <= end
+    cassettes = [c for c in doc["cassettes"] if inside(c["start"], c["end"])]
+    clusters = [cl for cl in doc["clusters"] if any(inside(a, b) for a, b in cl["sites"])]
+    coils = [cc for cc in doc["coiled_coils"] if inside(cc["start"], cc["end"])]
+
+    # Rows from the top: disorder, three label levels, cassettes, coils, clusters
+    disorder_y, cassette_y, coil_y = 3.0, 1.0, -0.5
+    top = disorder_y + 0.8
+    bottom = coil_y - 0.5 - len(clusters)
+    height = 1.6 + 0.36 * (top - bottom)
     fig = plt.figure(figsize=(11, height))
-    ax = fig.add_axes([0.16, 0.55 / height, 0.8, 1 - 1.0 / height])
-    ax.set_xlim(0, length + 1)
-    ax.set_ylim(coil_y - 0.5 - len(clusters), 2.9)
+    ax = fig.add_axes([0.17, 0.55 / height, 0.79, 1 - 1.25 / height])
+    ax.set_xlim(lo - 0.5, hi + 0.5)
+    ax.set_ylim(bottom, top)
     ax.set_yticks([])
     for side in ("left", "right", "top"):
         ax.spines[side].set_visible(False)
     ax.set_xlabel("residue")
-    label_x = -0.01 * length
+    label_x = lo - 0.01 * view
+    # Residues per character of 7 pt text, for overlap checks
+    per_char = view * 4.0 / (0.79 * 11 * 72)
 
-    # Disorder probability
-    disorder = doc["disorder"]
-    xs = list(range(1, len(disorder) + 1))
-    ax.fill_between(xs, 2.1, [2.1 + 0.7 * d for d in disorder], color="#bbbbbb", linewidth=0, step="mid")
-    ax.plot([1, length], [2.1 + 0.35, 2.1 + 0.35], color="#888888", linewidth=0.4, linestyle=":")
-    ax.text(label_x, 2.45, "disorder", ha="right", va="center", fontsize=8)
+    disorder = doc["disorder"][lo - 1 : hi]
+    xs = list(range(lo, lo + len(disorder)))
+    ax.fill_between(xs, disorder_y, [disorder_y + 0.7 * d for d in disorder], color="#bbbbbb", linewidth=0, step="mid")
+    ax.plot([lo, hi], [disorder_y + 0.35] * 2, color="#888888", linewidth=0.4, linestyle=":")
+    ax.text(label_x, disorder_y + 0.35, "disorder", ha="right", va="center", fontsize=8)
 
-    # Backbone and cassettes
-    ax.plot([1, length], [1, 1], color="#444444", linewidth=1.5, zorder=1)
-    ax.text(label_x, 1, "cassettes", ha="right", va="center", fontsize=8)
+    ax.plot([lo, hi], [cassette_y] * 2, color="#444444", linewidth=1.5, zorder=1)
+    ax.text(label_x, cassette_y, "cassettes", ha="right", va="center", fontsize=8)
     families = []
     for c in doc["cassettes"]:
         if c["family"] and c["family"] not in families:
             families.append(c["family"])
-    for c in doc["cassettes"]:
+    levels = [[] for _ in range(3)]  # occupied (start, end) per label level
+    below = []  # occupied spans for motif text under the cassettes
+
+    def place(spans, start, end):
+        return not any(start < b and a < end for a, b in spans)
+
+    for c in cassettes:
         width = c["end"] - c["start"] + 1
         if c["family"] is None:
-            ax.add_patch(Rectangle((c["start"], 0.75), width, 0.5, facecolor="#dddddd", edgecolor="#777777", hatch="///", linewidth=0.6, zorder=2))
-            ax.text(c["start"] + width / 2, 1.38, f"structured p{c['period']}", ha="center", va="bottom", fontsize=6.5, color="#555555")
+            ax.add_patch(Rectangle((c["start"], cassette_y - 0.25), width, 0.5, facecolor="#dddddd", edgecolor="#777777", hatch="///", linewidth=0.6, zorder=2))
             continue
         colour = FAMILY_COLOURS[families.index(c["family"]) % len(FAMILY_COLOURS)]
-        hatch = ".." if c.get("composite") else None
-        ax.add_patch(Rectangle((c["start"], 0.7), width, 0.6, facecolor=colour, edgecolor="black", linewidth=0.6, hatch=hatch, zorder=2))
-        for unit in (c["units"] or [])[1:]:
-            ax.plot([unit[0], unit[0]], [0.7, 1.3], color="white", linewidth=0.5, zorder=3)
+        ax.add_patch(Rectangle((c["start"], cassette_y - 0.3), width, 0.6, facecolor=colour, edgecolor="black", linewidth=0.6, zorder=2))
+        # Unit subtypes: a mixture shades each unit by subtype; a composite
+        # shades its sub-units (approximated as equal parts of each unit)
+        shade = {"b": 0.45, "c": 0.25}
+        if c.get("mixed"):
+            for unit, letter in zip(c["units"] or [], c["mixed"]["pattern"]):
+                if letter in shade:
+                    ax.add_patch(Rectangle((unit[0], cassette_y - 0.3), unit[1] - unit[0] + 1, 0.6, facecolor="white", alpha=shade[letter], linewidth=0, zorder=2.5))
+        elif c.get("composite"):
+            parts = c["composite"]["parts"]
+            for unit in c["units"] or []:
+                size = (unit[1] - unit[0] + 1) / parts
+                for k in range(1, parts):
+                    ax.add_patch(Rectangle((unit[0] + k * size, cassette_y - 0.3), size, 0.6, facecolor="white", alpha=shade["bc"[k - 1]], linewidth=0, zorder=2.5))
+        if view / width < 400:
+            for unit in (c["units"] or [])[1:]:
+                ax.plot([unit[0], unit[0]], [cassette_y - 0.3, cassette_y + 0.3], color="white", linewidth=0.5, zorder=3)
         text = f"{c['label']} p{c['period']}×{len(c['units'] or [])}"
         if c.get("composite"):
-            text += f" ({c['composite']['parts']}×{c['composite']['sub_period']})"
-        ax.text(c["start"] + width / 2, 1.38, text, ha="center", va="bottom", fontsize=7)
-        if c["periodic_motifs"]:
-            ax.text(c["start"] + width / 2, 0.62, "\n".join(c["periodic_motifs"][:3]), ha="center", va="top", fontsize=5.5, color="#333333")
+            text += f" = {c['composite']['parts']}×{c['composite']['sub_period']}"
+        if c.get("mixed"):
+            text += f", {c['mixed']['types']} subtypes " + ("in blocks" if c["mixed"].get("arrangement") == "in blocks" else "mixed")
+        centre = c["start"] + width / 2
+        half = len(text) * per_char / 2
+        for k, spans in enumerate(levels):
+            if place(spans, centre - half, centre + half):
+                spans.append((centre - half, centre + half))
+                ax.text(centre, cassette_y + 0.38 + 0.42 * k, text, ha="center", va="bottom", fontsize=7)
+                break
+        motifs = c["periodic_motifs"][:3]
+        if motifs:
+            half = max(len(m) for m in motifs) * per_char * 0.8 / 2
+            if place(below, centre - half, centre + half):
+                below.append((centre - half, centre + half))
+                ax.text(centre, cassette_y - 0.38, "\n".join(motifs), ha="center", va="top", fontsize=5.5, color="#333333")
 
-    # Coiled coils
     ax.text(label_x, coil_y, "coiled coils", ha="right", va="center", fontsize=8)
-    ax.plot([1, length], [coil_y, coil_y], color="#dddddd", linewidth=0.6)
-    for cc in doc["coiled_coils"]:
+    ax.plot([lo, hi], [coil_y] * 2, color="#dddddd", linewidth=0.6)
+    for cc in coils:
         ax.add_patch(Rectangle((cc["start"], coil_y - 0.2), cc["end"] - cc["start"] + 1, 0.4, facecolor="#8cd17d", edgecolor="#2f6b28", linewidth=0.6))
 
-    # Motif clusters: span and sites
     for k, cl in enumerate(clusters):
         y = coil_y - 1 - k
         ax.text(label_x, y, cl["class"], ha="right", va="center", fontsize=7)
-        ax.plot([1, length], [y, y], color="#eeeeee", linewidth=0.6)
-        ax.plot([cl["start"], cl["end"]], [y, y], color="#999999", linewidth=2.5, solid_capstyle="butt")
+        ax.plot([lo, hi], [y, y], color="#eeeeee", linewidth=0.6)
+        ax.plot([max(cl["start"], lo), min(cl["end"], hi)], [y, y], color="#999999", linewidth=2.5, solid_capstyle="butt")
         for start, end in cl["sites"]:
-            ax.add_patch(Rectangle((start, y - 0.22), max(end - start + 1, length / 400), 0.44, facecolor="#d62728", linewidth=0))
+            if inside(start, end):
+                ax.add_patch(Rectangle((start, y - 0.22), max(end - start + 1, view / 400), 0.44, facecolor="#d62728", linewidth=0))
 
-    handles = [Patch(facecolor=FAMILY_COLOURS[i % len(FAMILY_COLOURS)], edgecolor="black", label=f"family {f}") for i, f in enumerate(families)]
-    handles += [Patch(facecolor="#dddddd", hatch="///", edgecolor="#777777", label="structured repeat"), Patch(facecolor="white", edgecolor="black", hatch="..", label="composite unit"), Patch(facecolor="#d62728", label="motif site")]
-    fig.legend(handles=handles, loc="upper center", ncol=len(handles), fontsize=7, frameon=False, bbox_to_anchor=(0.56, 0.995))
-    fig.suptitle(f"{doc['name']} ({doc['protein']}, {length} aa)", x=0.02, y=0.99, ha="left", fontsize=10)
+    shown = {c["family"] for c in cassettes}
+    handles = [Patch(facecolor=FAMILY_COLOURS[i % len(FAMILY_COLOURS)], edgecolor="black", label=f"family {f}") for i, f in enumerate(families) if f in shown]
+    handles += [
+        Patch(facecolor="#dddddd", hatch="///", edgecolor="#777777", label="structured repeat"),
+        Patch(facecolor="#9fb8d3", edgecolor="black", label="lighter: unit subtype b/c"),
+        Patch(facecolor="#d62728", label="motif site"),
+    ]
+    fig.legend(handles=handles, loc="upper left", ncol=min(len(handles), 6), fontsize=7, frameon=False, bbox_to_anchor=(0.01, 1 - 0.38 / height))
+    where = f", residues {lo}-{hi}" if region else ""
+    fig.suptitle(f"{doc['name']} ({doc['protein']}, {length} aa{where})", x=0.015, y=1 - 0.08 / height, ha="left", va="top", fontsize=10)
     fig.savefig(path, dpi=130)
     plt.close(fig)
 
@@ -185,6 +229,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("json", nargs="+")
     parser.add_argument("--out", default=".")
+    parser.add_argument("--region", help="START-END: draw only this part of each architecture")
     args = parser.parse_args()
     os.makedirs(args.out, exist_ok=True)
     for path in args.json:
@@ -192,7 +237,10 @@ def main():
             doc = json.load(f)
         out = os.path.join(args.out, os.path.basename(path).rsplit(".", 1)[0] + ".png")
         if "disorder" in doc and "cassettes" in doc:
-            plot_architecture(doc, out)
+            region = tuple(int(x) for x in args.region.split("-")) if args.region else None
+            if region:
+                out = out[: -len(".png")] + f"_{region[0]}-{region[1]}.png"
+            plot_architecture(doc, out, region)
         else:
             plot(doc, out)
         print("wrote", out)
