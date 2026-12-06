@@ -221,7 +221,11 @@ def plot_architecture(doc, path, region=None):
         y = coil_y - 1 - k
         ax.text(label_x, y, cl["class"], ha="right", va="center", fontsize=7)
         ax.plot([lo, hi], [y, y], color="#eeeeee", linewidth=0.6)
-        ax.plot([max(cl["start"], lo), min(cl["end"], hi)], [y, y], color="#999999", linewidth=2.5, solid_capstyle="butt")
+        array = next((a for a in doc.get("arrays", []) if cl["class"] in [a["class"]] + a.get("same_sites", [])), None)
+        ax.plot([max(cl["start"], lo), min(cl["end"], hi)], [y, y], color="#1f4e9c" if array else "#999999", linewidth=4 if array else 2.5, solid_capstyle="butt")
+        if array:
+            short = "array, conserved flanks" if array["flank_p"] <= 0.05 else "array, motif only"
+            ax.text(max(cl["start"], lo), y + 0.26, short, ha="left", va="bottom", fontsize=6, color="#1f4e9c")
         for start, end in cl["sites"]:
             if inside(start, end):
                 ax.add_patch(Rectangle((start, y - 0.22), max(end - start + 1, view / 400), 0.44, facecolor="#d62728", linewidth=0))
@@ -234,6 +238,7 @@ def plot_architecture(doc, path, region=None):
         Patch(facecolor="#9a9a9a", label="low-complexity tract"),
         Patch(facecolor="#9fb8d3", edgecolor="black", label="lighter: unit subtype b/c"),
         Patch(facecolor="#d62728", label="motif site"),
+        Patch(facecolor="#1f4e9c", label="motif-anchored array"),
     ]
     fig.legend(handles=handles, loc="upper left", ncol=min(len(handles), 6), fontsize=7, frameon=False, bbox_to_anchor=(0.01, 1 - 0.38 / height))
     where = f", residues {lo}-{hi}" if region else ""

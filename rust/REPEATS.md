@@ -217,6 +217,110 @@ Examples from the test proteins:
 - **Pan1 TQPVQP cassette**: a near-perfect repeat with no ELM motif, a
   candidate for an unannotated one.
 
+## Two kinds of motif repetition: repeat cassettes and motif-anchored arrays
+
+Proteins hold motifs repeatedly in two different ways, and the report
+calls them separately:
+
+- **Repeat cassettes** (sequence-based): the units align to each other,
+  linkers included, so the sequence itself repeats. These are detected by
+  gapped self-alignment, so units may differ in length.
+- **Motif-anchored arrays** (motif-based): an ELM class held at many sites
+  in disorder at varying spacing, with little sequence in common between
+  sites. This is disorder with the motifs selectively maintained, not a
+  repeat.
+
+### Gapped repeat detection
+
+The ungapped periodogram compares residue j with j+d at a fixed lag, so it
+loses repeats whose units vary in length: each indel shifts the phase.
+It now only proposes **seeds**, at 80% of its threshold. Each seed is then
+handled as follows:
+
+1. **Grown by gapped alignment.** The wraparound alignment (affine gaps)
+   is run over the seed and up to 3 periods either side. The run of units
+   around the seed whose score against the unit profile is above
+   background, and at least 30% of the seed units' median, is kept, with
+   single weak units bridged. Growth only extends a seed, never shrinks
+   it.
+2. **Tried at several periods.** Periods within 25% of the seed's are
+   tried, since unit lengths vary. The seed's own period wins unless
+   another is clearly better.
+3. **Tested.** The region is kept if its gapped alignment score beats 20
+   shuffles of its own residues, realigned the same way, by z ≥ 4.
+4. **Resolved against overlaps.** Overlapping candidates of similar period
+   (within 30%) are merged when the union scores at least as well, since an
+   array whose seeds were split by length variants is one cassette.
+   Otherwise the higher z wins, and small overlaps between neighbours are
+   split at the midpoint.
+
+Tracts (homopolymers, 2-3 residue repeats) still come straight from the
+periodogram, because shuffling a homopolymer changes nothing.
+
+Effect on the synthetic tests:
+
+- SYN8, 9 units of an 11-residue unit with 1-3 residue indels, was
+  missed completely before and is now found (88-181, period 11).
+- SYN6's interleaved subtype order now matches the construction exactly.
+- SYN7's mixed 7/11-residue units are covered by one cassette.
+
+Effect on real proteins:
+
+- **Nsp1** is one cassette (71-599, period 19). It runs from the NxFG
+  repeats through the transition zone, where FxFG-type units appear among
+  NxFG-type ones, into the regular FxFG array, and those units come out
+  as an interleaved subtype mixture.
+- **Q8I492**'s 33-residue units and their 25-residue deletion variants
+  now align as one cassette, where they were separate groups C D C.
+- **Phactr1**'s RPEL cassette keeps all four units.
+
+The composite-unit test now asks that neighbouring sub-units be similar
+*in register*: one EDSSMat62 unit per residue better column against column
+than shifted. That separates SYN5's YSPTSPS/YKPEKPE sub-units (gain 1.97)
+from SYN3's unrelated halves (0.92), where the earlier composition-based
+cut-off was fragile.
+
+### Motif-anchored arrays
+
+A motif cluster (landing strip) is an array when all of these hold:
+
+- it has at least 4 sites;
+- the sites are far beyond the class's expected matches (Poisson tail p ≤
+  10⁻⁵; short patterns that composition makes common, such as S/T-P, RR/KR
+  and SG, cluster weakly everywhere in disorder);
+- its median gap is at most 30 residues;
+- fewer than half its sites lie in repeats.
+
+Each array is described by:
+
+- **Spacing**: regular, in close runs separated by longer gaps (e.g. DPF
+  pairs), or irregular, with the gap range.
+- **Flank conservation**: the 6 residues before and after each site,
+  scored as mean column information against the same number of anchors
+  placed at random in the same stretch (200 draws). The array is "motif
+  with conserved flanks" at p ≤ 0.05, otherwise "motif only" (flanks not
+  conserved), which is the selective-maintenance case. A flank consensus is
+  shown, and with conserved flanks, any sites whose flanks are unlike the
+  rest.
+- **Shared sites**: classes whose arrays mostly share sites are listed
+  once ("same sites as ...").
+
+Arrays appear in a report section and the linear summary, in the JSON, and
+in the plot as a dark blue cluster span. On the ELM proteins, **114 arrays
+in 104 proteins**, 18 with conserved flanks. The commonest classes are
+DOC_WW_Pin1_4 (12), the CDC14/CDK SPxK sites (15), N-glycosylation sites
+(6), and LIG_SH2_CRK, profilin, EVH1 and EH (NPF) ligands (5 each).
+
+**Eps15R shows both kinds.** Its AP2 region (599-841) is an array: 21 DPF
+sites in close runs, with flanks mildly conserved (p 0.03). Within it, the
+densest stretch (611-649, `DPF[KQ]xxDPF[KG]x` x 4) is a genuine
+11-residue repeat cassette with AP2 in phase. The BRCT, USP7 and other
+clusters in the region ride on the same sites.
+
+On the full ELM set (3 min 50 s on 4 threads, up from 1 min 50 s for the
+gapped tests), there are 141 ELM cassettes in 116 proteins and 258 plain
+repeats.
+
 ## Low-complexity tracts are not cassettes
 
 The point of a cassette is a unit that motifs can repeat in, with the

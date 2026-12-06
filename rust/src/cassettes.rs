@@ -976,15 +976,18 @@ pub fn sub_units(
     settings: &AlignSettings,
 ) -> Option<SubUnits> {
     (2..=3)
-        .filter(|&d| period % d == 0 && period / d >= 3)
+        .filter(|&d| period % d == 0 && period / d >= 4)
         .filter_map(|d| {
             let q = period / d;
             let a = align(residues, offset, q, matrix, settings)?;
             let alternation = unit_subtypes(&a, residues, matrix)?;
             // The sub-units must be variants of one another: neighbours
             // more alike than the composition alone explains
-            let related = alternation.scores[0] - alternation.baseline
-                >= 0.25 * (alternation.scores[d - 1] - alternation.baseline);
+            // Sub-units must be variants of one another: neighbours alike
+            // position by position, not just in composition (one EDSSMat62
+            // unit per residue better in register than shifted)
+            let related = alternation.register_gain >= 1.0;
+
             (alternation.k == d && related).then_some(SubUnits {
                 sub_period: q,
                 alternation,
@@ -1227,6 +1230,10 @@ pub struct SuperUnit {
     pub p: f64,
     /// Score expected between residues drawn from the cassette's composition
     pub baseline: f64,
+    /// How much better neighbouring units score in register (column against
+    /// the same column) than shifted against each other: similarity of
+    /// position, not just of composition
+    pub register_gain: f64,
     /// Subtype of each unit: a, b, ...
     pub pattern: String,
 }
@@ -1296,14 +1303,158 @@ pub fn unit_subtypes(alignment: &Alignment, residues: &[u8], matrix: &Matrix) ->
     let total: f64 = f.iter().sum::<f64>().max(1.0);
     f.iter_mut().for_each(|x| *x /= total);
     let baseline = expected_score(&f, &f, matrix);
+    let period = grid.first().map_or(0, |u| u.len());
+    let shifted: Vec<f64> = (1..period)
+        .filter_map(|r| {
+            let v: Vec<f64> = (0..n - 1)
+                .filter_map(|i| {
+                    let rotated: Vec<Option<usize>> =
+                        (0..period).map(|c| grid[i + 1][(c + r) % period]).collect();
+                    pair(&grid[i], &rotated)
+                })
+                .collect();
+            (!v.is_empty()).then(|| v.iter().sum::<f64>() / v.len() as f64)
+        })
+        .collect();
+    let out_of_register = shifted.iter().sum::<f64>() / shifted.len().max(1) as f64;
+    let register_gain = scores[0] - out_of_register;
     Some(SuperUnit {
         k,
         scores,
         gain,
         p,
         baseline,
+        register_gain,
         pattern,
     })
+}
+
+/// Score of each unit against the alignment's profile: expected
+/// substitution scores of its matched residues, less gap costs for its
+/// insertions and for columns it skips. Above 0 a unit looks like the
+/// profile; random sequence scores below 0.
+pub fn unit_scores(
+    alignment: &Alignment,
+    residues: &[u8],
+    matrix: &Matrix,
+    s: &AlignSettings,
+) -> Vec<f64> {
+    let scores = column_scores(&alignment.profile, matrix);
+    let n = alignment.units.len();
+    let mut total = vec![0.0; n];
+    let mut matched = vec![vec![false; alignment.period]; n];
+    let mut previous_inserted = false;
+    for (pl, &r) in alignment.places.iter().zip(residues) {
+        if pl.inserted {
+            total[pl.unit] -= if previous_inserted {
+                s.gap_extend
+            } else {
+                s.gap_open
+            };
+        } else {
+            total[pl.unit] += index(r).map_or(0.0, |a| scores[pl.column][a]);
+            matched[pl.unit][pl.column] = true;
+        }
+        previous_inserted = pl.inserted;
+    }
+    // Skipped columns inside a unit (not the ragged ends of the region)
+    for (u, cols) in matched.iter().enumerate() {
+        if u == 0 || u + 1 == n {
+            continue;
+        }
+        let missing = cols.iter().filter(|m| !**m).count();
+        if missing > 0 {
+            total[u] -= s.gap_open + s.gap_extend * (missing - 1) as f64;
+        }
+    }
+    total
+}
+
+/// Grow a seed region (1-based, inclusive) into a gapped cassette: align a
+/// window of up to `reach` periods either side (within `lo..=hi`), then keep
+/// the run of units around the seed that score above background against
+/// the unit profile, allowing one weak unit between good ones. Returns the
+/// grown region's bounds.
+#[allow(clippy::too_many_arguments)]
+pub fn grow(
+    seq: &[u8],
+    lo: usize,
+    hi: usize,
+    seed: (usize, usize),
+    period: usize,
+    reach: usize,
+    matrix: &Matrix,
+    s: &AlignSettings,
+) -> Option<(usize, usize)> {
+    let from = seed.0.saturating_sub(reach * period).max(lo);
+    let to = (seed.1 + reach * period).min(hi);
+    let residues = &seq[from - 1..to];
+    let a = align(residues, from, period, matrix, s)?;
+    let scores = unit_scores(&a, residues, matrix, s);
+    let centre = (seed.0 + seed.1) / 2;
+    let middle = a
+        .units
+        .iter()
+        .position(|u| u.start <= centre && centre <= u.end)?;
+    // A unit is good if it scores above background and at least 30% of
+    // the median of the seed's own units, so growth stops at flanks that
+    // only share the repeat's composition
+    let mut inside: Vec<f64> = a
+        .units
+        .iter()
+        .zip(&scores)
+        .filter(|(u, _)| u.start >= seed.0 && u.end <= seed.1)
+        .map(|(_, &s)| s)
+        .collect();
+    inside.sort_by(|x, y| x.partial_cmp(y).unwrap());
+    let floor = inside
+        .get(inside.len() / 2)
+        .map_or(0.0, |m| 0.3 * m.max(0.0));
+    let good = |u: usize| scores[u] > floor;
+    if !good(middle) {
+        return None;
+    }
+    // Extend while units are good, bridging single weak units
+    let mut first = middle;
+    while first > 0 && (good(first - 1) || (first >= 2 && good(first - 2))) {
+        first -= if good(first - 1) { 1 } else { 2 };
+    }
+    let mut last = middle;
+    while last + 1 < a.units.len()
+        && (good(last + 1) || (last + 2 < a.units.len() && good(last + 2)))
+    {
+        last += if good(last + 1) { 1 } else { 2 };
+    }
+    Some((a.units[first].start, a.units[last].end))
+}
+
+/// How far a region's gapped alignment at `period` beats the same residues
+/// shuffled and aligned the same way: a z-score over `n` shuffles
+pub fn gapped_z(
+    residues: &[u8],
+    period: usize,
+    matrix: &Matrix,
+    s: &AlignSettings,
+    rng: &mut Rng,
+    n: usize,
+) -> f64 {
+    let Some(observed) = align(residues, 1, period, matrix, s) else {
+        return f64::NEG_INFINITY;
+    };
+    let mut shuffled = residues.to_vec();
+    let null: Vec<f64> = (0..n)
+        .filter_map(|_| {
+            rng.shuffle(&mut shuffled);
+            align(&shuffled, 1, period, matrix, s).map(|a| a.score)
+        })
+        .collect();
+    if null.len() < 2 {
+        return f64::NEG_INFINITY;
+    }
+    let mean = null.iter().sum::<f64>() / null.len() as f64;
+    let sd =
+        (null.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / (null.len() - 1) as f64).sqrt();
+    (observed.score - mean) / sd.max(1e-9)
 }
 
 #[cfg(test)]

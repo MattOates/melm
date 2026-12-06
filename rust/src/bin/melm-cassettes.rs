@@ -54,6 +54,13 @@ const MIN_COILED_COIL: usize = 21;
 /// Cassettes whose unit profiles are at least this similar (and whose
 /// periods are within 25%) are the same group
 const GROUP_SIMILARITY: f64 = 0.5;
+/// Seeds come from the periodogram at this fraction of its threshold
+const SEED_FRACTION: f32 = 0.8;
+/// Seeds are grown by gapped alignment up to this many periods each side
+const GROW_REACH: usize = 3;
+/// A repeat's gapped alignment must beat shuffles by this z (20 shuffles)
+const GAPPED_Z: f64 = 4.0;
+const GAPPED_SHUFFLES: usize = 20;
 /// Unit subtypes are reported at this permutation p-value
 const SUBTYPE_P: f64 = 0.01;
 /// Width of the architecture schematic in characters
@@ -161,6 +168,8 @@ struct CassetteReport {
     label: String,
     /// Carries ELM motifs (in phase with the unit, or beyond chance)
     elm_bearing: bool,
+    /// z of the gapped alignment score against shuffles of the residues
+    gapped_z: f64,
     /// Given the full cassette analysis (ELM-bearing, or --all-repeats)
     analysed: bool,
     /// The unit is made of sub-units in a regular pattern of subtypes
@@ -228,6 +237,254 @@ struct ClusterReport {
     spacing_periods: Option<f64>,
 }
 
+/// An ELM class held at many sites at variable spacing, where the sequence
+/// between sites is not a repeat: a motif-anchored array
+struct MotifArray {
+    class: String,
+    start: usize,
+    end: usize,
+    sites: Vec<Site>,
+    gaps: Vec<usize>,
+    spacing: String,
+    /// Mean information (bits) of the flank columns, and the chance of as
+    /// much at random anchor points in the same stretch
+    flank_information: f64,
+    flank_p: f64,
+    /// Flank consensus: 6 residues before, the motif, 6 after
+    flank_logo: String,
+    /// Sites whose flanks are unlike the others
+    divergent: Vec<usize>,
+    /// Fraction of the sites inside repeats
+    in_repeats: f64,
+    /// Other classes whose array is on mostly the same sites
+    same_sites: Vec<String>,
+}
+
+impl MotifArray {
+    fn kind(&self) -> &'static str {
+        if self.flank_p <= ARRAY_FLANK_P {
+            "motif with conserved flanks"
+        } else {
+            "motif only (flanks not conserved)"
+        }
+    }
+}
+
+const FLANK: usize = 6;
+const MIN_ARRAY_SITES: usize = 4;
+/// Sites of an array are close: median gap at most this
+const MAX_ARRAY_GAP: usize = 30;
+/// An array's sites must be far beyond the class's expected matches
+/// (Poisson tail p ≤ 1e-5): short patterns that composition alone makes
+/// common (S/T-P, RR/KR, SG) cluster weakly everywhere in disorder
+const ARRAY_MIN_SCORE: f64 = 5.0;
+const ARRAY_FLANK_P: f64 = 0.05;
+
+/// Flank columns (FLANK before the start, FLANK after the end) of sites
+/// anchored at (start, end): residue indices per column
+fn flank_columns(seq: &[u8], anchors: &[(usize, usize)]) -> Vec<Vec<usize>> {
+    let mut cols = vec![Vec::new(); 2 * FLANK];
+    for &(start, end) in anchors {
+        for k in 0..FLANK {
+            if let Some(pos) = start.checked_sub(FLANK - k).filter(|&p| p >= 1) {
+                if let Some(a) = residue_index(seq[pos - 1]) {
+                    cols[k].push(a);
+                }
+            }
+            let pos = end + 1 + k;
+            if pos <= seq.len() {
+                if let Some(a) = residue_index(seq[pos - 1]) {
+                    cols[FLANK + k].push(a);
+                }
+            }
+        }
+    }
+    cols
+}
+
+fn residue_index(r: u8) -> Option<usize> {
+    stats::ALPHABET
+        .iter()
+        .position(|&a| a == r.to_ascii_uppercase())
+}
+
+/// Frequencies of a column with one pseudocount spread over the background
+fn column_frequencies(col: &[usize], bg: &[f64; 20]) -> [f64; 20] {
+    let mut f = [0.0; 20];
+    for &a in col {
+        f[a] += 1.0;
+    }
+    let total = col.len() as f64 + 1.0;
+    std::array::from_fn(|a| (f[a] + bg[a]) / total)
+}
+
+fn mean_information(cols: &[Vec<usize>], bg: &[f64; 20]) -> f64 {
+    cols.iter()
+        .map(|col| {
+            let f = column_frequencies(col, bg);
+            (0..20).map(|a| f[a] * (f[a] / bg[a]).log2()).sum::<f64>()
+        })
+        .sum::<f64>()
+        / cols.len() as f64
+}
+
+fn motif_array(
+    seq: &[u8],
+    cl: &ClusterReport,
+    repeats: &[CassetteReport],
+    rng: &mut Rng,
+) -> Option<MotifArray> {
+    if cl.sites.len() < MIN_ARRAY_SITES || cl.cluster.score < ARRAY_MIN_SCORE {
+        return None;
+    }
+    let in_repeats = cl
+        .sites
+        .iter()
+        .filter(|s| {
+            repeats
+                .iter()
+                .any(|c| c.kind != CassetteKind::Structured && c.start <= s.start && s.end <= c.end)
+        })
+        .count() as f64
+        / cl.sites.len() as f64;
+    if in_repeats >= 0.5 {
+        return None;
+    }
+    let mut gaps_sorted: Vec<usize> = cl
+        .sites
+        .windows(2)
+        .map(|w| w[1].start - w[0].start)
+        .collect();
+    gaps_sorted.sort_unstable();
+    if gaps_sorted[gaps_sorted.len() / 2] > MAX_ARRAY_GAP {
+        return None;
+    }
+    let bg = stats::global_composition();
+    let anchors: Vec<(usize, usize)> = cl.sites.iter().map(|s| (s.start, s.end)).collect();
+    let cols = flank_columns(seq, &anchors);
+    let observed = mean_information(&cols, &bg);
+    // Null: as many anchors placed at random in the same stretch, with the
+    // sites' own lengths
+    let (lo, hi) = (cl.cluster.start, cl.cluster.end);
+    let trials = 200;
+    let mut hits = 0;
+    for _ in 0..trials {
+        let random: Vec<(usize, usize)> = cl
+            .sites
+            .iter()
+            .map(|s| {
+                let start = lo + rng.below(hi - lo + 1);
+                (start, start + (s.end - s.start))
+            })
+            .collect();
+        if mean_information(&flank_columns(seq, &random), &bg) >= observed {
+            hits += 1;
+        }
+    }
+    let flank_p = (hits + 1) as f64 / (trials + 1) as f64;
+    // Consensus: a residue at half the column, a pair of like residues at
+    // 60%, else x
+    let groups: [&[u8]; 6] = [b"DE", b"KR", b"ST", b"NQ", b"ILVM", b"FYW"];
+    let letter = |col: &Vec<usize>| -> String {
+        let mut counts = [0usize; 20];
+        col.iter().for_each(|&a| counts[a] += 1);
+        let n = col.len().max(1) as f64;
+        let top = (0..20).max_by_key(|&a| counts[a]).unwrap();
+        if counts[top] as f64 >= 0.4 * n {
+            return (stats::ALPHABET[top] as char).to_string();
+        }
+        for g in groups {
+            let c: usize = g
+                .iter()
+                .filter_map(|&r| residue_index(r))
+                .map(|a| counts[a])
+                .sum();
+            if c as f64 >= 0.5 * n {
+                return format!("[{}]", String::from_utf8_lossy(g));
+            }
+        }
+        "x".to_string()
+    };
+    let motif_text = {
+        let first = &cl.sites[0];
+        String::from_utf8_lossy(&seq[first.start - 1..first.end]).to_string()
+    };
+    let flank_logo = format!(
+        "{} {} {}",
+        cols[..FLANK].iter().map(letter).collect::<String>(),
+        motif_text,
+        cols[FLANK..].iter().map(letter).collect::<String>()
+    );
+    // Divergent: a site's flanks score well below the others against the
+    // flank profile
+    let profile: Vec<[f64; 20]> = cols.iter().map(|c| column_frequencies(c, &bg)).collect();
+    let site_scores: Vec<f64> = anchors
+        .iter()
+        .map(|&a| {
+            flank_columns(seq, &[a])
+                .iter()
+                .zip(&profile)
+                .map(|(col, f)| col.iter().map(|&r| (f[r] / bg[r]).log2()).sum::<f64>())
+                .sum()
+        })
+        .collect();
+    let mean = site_scores.iter().sum::<f64>() / site_scores.len() as f64;
+    let sd = (site_scores.iter().map(|x| (x - mean).powi(2)).sum::<f64>()
+        / site_scores.len() as f64)
+        .sqrt();
+    let divergent = if flank_p <= ARRAY_FLANK_P {
+        anchors
+            .iter()
+            .zip(&site_scores)
+            .filter(|(_, &x)| x < mean - 1.5 * sd)
+            .map(|(a, _)| a.0)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let gaps: Vec<usize> = cl
+        .sites
+        .windows(2)
+        .map(|w| w[1].start - w[0].start)
+        .collect();
+    let g = gaps.iter().map(|&x| x as f64).collect::<Vec<_>>();
+    let gm = g.iter().sum::<f64>() / g.len() as f64;
+    let gsd = (g.iter().map(|x| (x - gm).powi(2)).sum::<f64>() / g.len() as f64).sqrt();
+    let short = gaps.iter().filter(|&&x| x <= 8).count();
+    let mut sorted = gaps.clone();
+    sorted.sort_unstable();
+    let spacing = if gsd / gm <= 0.3 {
+        format!("regular, about every {gm:.0}")
+    } else if short * 4 >= gaps.len() && short * 4 <= 3 * gaps.len() {
+        let long: Vec<usize> = sorted.iter().copied().filter(|&x| x > 8).collect();
+        format!(
+            "in close runs ({short} gaps of 8 or less) separated by longer gaps (median {})",
+            long.get(long.len() / 2).copied().unwrap_or(0)
+        )
+    } else {
+        format!(
+            "irregular, gaps {}-{} (median {})",
+            sorted[0],
+            sorted[sorted.len() - 1],
+            sorted[sorted.len() / 2]
+        )
+    };
+    Some(MotifArray {
+        class: cl.class.clone(),
+        start: cl.cluster.start,
+        end: cl.cluster.end,
+        sites: cl.sites.clone(),
+        gaps,
+        spacing,
+        flank_information: observed,
+        flank_p,
+        flank_logo,
+        divergent,
+        in_repeats,
+        same_sites: Vec::new(),
+    })
+}
+
 struct ProteinReport {
     name: String,
     accession: String,
@@ -247,6 +504,8 @@ struct ProteinReport {
     /// Homopolymer and short degenerate repeats: periodic sequence with no
     /// unit for motifs to repeat in, kept out of the cassette analysis
     tracts: Vec<Tract>,
+    /// Motif-anchored arrays: landing strips not explained by a repeat
+    arrays: Vec<MotifArray>,
 }
 
 struct Tract {
@@ -501,6 +760,7 @@ fn analyse(
         similarities: Vec::new(),
         subtype_matches: Vec::new(),
         tracts: Vec::new(),
+        arrays: Vec::new(),
     };
     if len == 0 {
         return report;
@@ -579,9 +839,170 @@ fn analyse(
     }
 
     // Cassettes
+    // Repeats: the ungapped periodogram, at a lowered threshold, proposes
+    // seeds; each is grown by gapped alignment (units may differ in length)
+    // and kept if its gapped alignment beats shuffles of its residues
     let p = periodogram(seq, matrix, settings);
     let best = p.best(TOLERANCE, HARMONIC_RATIO, MIN_Z);
-    for region in repeats::regions(&p, &best, threshold, 5, TOLERANCE) {
+    let align_settings = AlignSettings::default();
+    let mut rng = Rng::new(
+        accession
+            .bytes()
+            .fold(7u64, |h, b| h.wrapping_mul(31).wrapping_add(b as u64)),
+    );
+    let mut candidates: Vec<(repeats::Region, f64)> = Vec::new();
+    for seed in repeats::regions(&p, &best, threshold * SEED_FRACTION, 5, TOLERANCE) {
+        let residues = &seq[seed.start - 1..seed.end];
+        // Tracts: shuffling a homopolymer changes nothing, so they're taken
+        // straight from the periodogram at the full threshold
+        if let Some(tract) = low_complexity(seed.start, residues, seed.period) {
+            if seed.max_z >= threshold
+                && !report
+                    .tracts
+                    .iter()
+                    .any(|t| t.start <= tract.end && tract.start <= t.end)
+            {
+                report.tracts.push(tract);
+            }
+            continue;
+        }
+        // Unit lengths vary, so the periodogram's period is a guess: try
+        // periods within 25% of it and keep the one whose gapped alignment
+        // beats shuffles most (quick screen, then a full test)
+        let low = ((seed.period as f64 * 0.75).floor() as usize).max(4);
+        let high = (seed.period as f64 * 1.25).ceil() as usize;
+        let mut best_fit: Option<(usize, usize, usize, f64)> = None;
+        for period in low..=high {
+            let (start, end) = cassettes::grow(
+                seq,
+                1,
+                len,
+                (seed.start, seed.end),
+                period,
+                GROW_REACH,
+                matrix,
+                &align_settings,
+            )
+            .unwrap_or((seed.start, seed.end));
+            if ((end - start + 1) as f64) < 1.5 * period as f64 {
+                continue;
+            }
+            // Growth only extends: the seed itself is evidence of a repeat
+            let (start, end) = (start.min(seed.start), end.max(seed.end));
+            let z = cassettes::gapped_z(
+                &seq[start - 1..end],
+                period,
+                matrix,
+                &align_settings,
+                &mut rng,
+                6,
+            );
+            // The quick screen is noisy: the seed's own period wins unless
+            // another is clearly better
+            let z_rank = if period == seed.period { z + 2.0 } else { z };
+            if best_fit.map_or(true, |b| z_rank > b.3) {
+                best_fit = Some((start, end, period, z_rank));
+            }
+        }
+        let Some((start, end, period, _)) = best_fit else {
+            continue;
+        };
+        let z = cassettes::gapped_z(
+            &seq[start - 1..end],
+            period,
+            matrix,
+            &align_settings,
+            &mut rng,
+            GAPPED_SHUFFLES,
+        );
+        if std::env::var_os("MELM_DEBUG").is_some() {
+            eprintln!(
+                "{name} seed {}-{} p{} z{:.1} -> grown {start}-{end} p{period} gapped z {z:.1}",
+                seed.start, seed.end, seed.period, seed.max_z
+            );
+        }
+        if z >= GAPPED_Z {
+            candidates.push((
+                repeats::Region {
+                    start,
+                    end,
+                    period,
+                    max_z: seed.max_z,
+                },
+                z,
+            ));
+        }
+    }
+    // Overlapping candidates: the higher gapped z wins, except that one of a
+    // similar period (within 30%) is merged in when the union scores at
+    // least as well (one array whose seeds were split by length variants)
+    candidates.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+    let mut accepted: Vec<(repeats::Region, f64)> = Vec::new();
+    for (r, z) in candidates {
+        let shared = |a: &repeats::Region| {
+            (r.end.min(a.end) as i64 - r.start.max(a.start) as i64 + 1).max(0) as f64
+        };
+        let Some(k) = accepted.iter().position(|(a, _)| {
+            shared(a) > 0.2 * (r.end - r.start + 1).min(a.end - a.start + 1) as f64
+        }) else {
+            accepted.push((r, z));
+            continue;
+        };
+        let a = &accepted[k].0;
+        let ratio = r.period.max(a.period) as f64 / r.period.min(a.period) as f64;
+        if ratio <= 1.3 {
+            let (start, end) = (a.start.min(r.start), a.end.max(r.end));
+            if (start, end) != (a.start, a.end) {
+                let union = cassettes::gapped_z(
+                    &seq[start - 1..end],
+                    a.period,
+                    matrix,
+                    &align_settings,
+                    &mut rng,
+                    GAPPED_SHUFFLES,
+                );
+                if union >= accepted[k].1 {
+                    let max_z = a.max_z.max(r.max_z);
+                    accepted[k] = (
+                        repeats::Region {
+                            start,
+                            end,
+                            period: a.period,
+                            max_z,
+                        },
+                        union,
+                    );
+                }
+            }
+        }
+    }
+    // A merge can make accepted regions overlap: keep the better of any pair
+    accepted.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+    let mut kept: Vec<(repeats::Region, f64)> = Vec::new();
+    for (r, z) in accepted {
+        let shared = |a: &repeats::Region| {
+            (r.end.min(a.end) as i64 - r.start.max(a.start) as i64 + 1).max(0) as f64
+        };
+        if !kept
+            .iter()
+            .any(|(a, _)| shared(a) > 0.2 * (r.end - r.start + 1).min(a.end - a.start + 1) as f64)
+        {
+            kept.push((r, z));
+        }
+    }
+    // Small overlaps between neighbours are split at their midpoint
+    kept.sort_by_key(|a| a.0.start);
+    for k in 1..kept.len() {
+        let (prev_end, next_start) = (kept[k - 1].0.end, kept[k].0.start);
+        if next_start <= prev_end {
+            let mid = (next_start + prev_end) / 2;
+            kept[k - 1].0.end = mid;
+            kept[k].0.start = mid + 1;
+        }
+    }
+    let mut accepted = kept;
+    accepted.sort_by_key(|a| a.0.start);
+    for (region, gapped) in accepted {
         let residues = &seq[region.start - 1..region.end];
         if let Some(tract) = low_complexity(region.start, residues, region.period) {
             report.tracts.push(tract);
@@ -621,6 +1042,7 @@ fn analyse(
             label: String::new(),
             elm_bearing: false,
             analysed: false,
+            gapped_z: gapped,
             composite: None,
             types: None,
         };
@@ -897,6 +1319,37 @@ fn analyse(
             .filter(|cl| cl.cluster.start <= cc.end && cc.start <= cl.cluster.end)
             .map(|cl| format!("{} {}-{}", cl.class, cl.cluster.start, cl.cluster.end))
             .collect();
+    }
+
+    // Motif-anchored arrays
+    let mut array_rng = Rng::new(rng.next_u64());
+    report.arrays = report
+        .clusters
+        .iter()
+        .filter_map(|cl| motif_array(seq, cl, &report.cassettes, &mut array_rng))
+        .collect();
+    // Classes whose patterns match the same residues: one array, listed once
+    let mut k = 0;
+    while k < report.arrays.len() {
+        let mut j = k + 1;
+        while j < report.arrays.len() {
+            let (a, b) = (&report.arrays[k], &report.arrays[j]);
+            let shared = b
+                .sites
+                .iter()
+                .filter(|s| a.sites.iter().any(|t| s.start <= t.end && t.start <= s.end))
+                .count();
+            if 2 * shared >= b.sites.len().min(a.sites.len())
+                && b.start <= a.end
+                && a.start <= b.end
+            {
+                let b = report.arrays.remove(j);
+                report.arrays[k].same_sites.push(b.class);
+            } else {
+                j += 1;
+            }
+        }
+        k += 1;
     }
 
     // Co-clustering: overlapping clusters of different classes, split by
@@ -1217,6 +1670,17 @@ fn architecture(r: &ProteinReport) -> String {
     }
     line.push('C');
     let _ = writeln!(out, "  {line}");
+    for a in &r.arrays {
+        let _ = writeln!(
+            out,
+            "  Motif array {} {}-{}: {} sites, {}",
+            a.class,
+            a.start,
+            a.end,
+            a.sites.len(),
+            a.kind()
+        );
+    }
 
     // Groups: members, similarity, and how they're arranged
     let labelled: Vec<&CassetteReport> = r
@@ -1390,8 +1854,8 @@ fn render(r: &ProteinReport) -> String {
         );
         let _ = writeln!(
             out,
-            "Plain repeat {} {}-{}: period {}, {} units{}, {:.0}% predicted disordered; no ELM class in phase with the unit",
-            c.label, c.start, c.end, c.period, units, consensus, c.disorder * 100.0
+            "Plain repeat {} {}-{}: period {}, {} units{}, gapped alignment z {:.1}, {:.0}% predicted disordered; no ELM class in phase with the unit",
+            c.label, c.start, c.end, c.period, units, consensus, c.gapped_z, c.disorder * 100.0
         );
     }
     if !r.tracts.is_empty() {
@@ -1406,15 +1870,19 @@ fn render(r: &ProteinReport) -> String {
             list.join(", ")
         );
     }
-    if !r.cassettes.is_empty() || !r.coiled_coils.is_empty() || !r.tracts.is_empty() {
+    if !r.cassettes.is_empty()
+        || !r.coiled_coils.is_empty()
+        || !r.tracts.is_empty()
+        || !r.arrays.is_empty()
+    {
         out += &architecture(r);
     }
     for c in &active {
         let a = c.alignment.as_ref().unwrap();
         let _ = writeln!(
             out,
-            "\n--- Cassette {} [{}] {}-{}: {}, period {} (z {:.1}), {} units, {:.0}% predicted disordered, complexity {:.2}, heptad score {:.2}",
-            c.id, c.label, c.start, c.end, c.kind.label(), c.period, c.max_z, a.units.len(), c.disorder * 100.0, c.complexity, c.heptad
+            "\n--- Cassette {} [{}] {}-{}: {}, period {} (periodogram z {:.1}, gapped alignment z {:.1}), {} units, {:.0}% predicted disordered, complexity {:.2}, heptad score {:.2}",
+            c.id, c.label, c.start, c.end, c.kind.label(), c.period, c.max_z, c.gapped_z, a.units.len(), c.disorder * 100.0, c.complexity, c.heptad
         );
         if let Some(k) = &c.composite {
             let _ = writeln!(
@@ -1569,6 +2037,35 @@ fn render(r: &ProteinReport) -> String {
                 cl.spacing_periods.map_or(String::new(), |s| format!(" ({s:.2} periods)")),
                 cl.relation
             );
+        }
+    }
+    if !r.arrays.is_empty() {
+        let _ = writeln!(
+            out,
+            "\n--- Motif-anchored arrays (ELM sites at varying spacing; the sequence between them is not a repeat)"
+        );
+        for a in &r.arrays {
+            let _ = writeln!(
+                out,
+                "{:<26} {:>5}-{:<5} {:>2} sites, {}; {} (flank information {:.2} bits, p {:.3}); {:.0}% of sites in repeats",
+                a.class,
+                a.start,
+                a.end,
+                a.sites.len(),
+                a.spacing,
+                a.kind(),
+                a.flank_information,
+                a.flank_p,
+                a.in_repeats * 100.0
+            );
+            let _ = writeln!(out, "{:<26} flanks: {}", "", a.flank_logo);
+            if !a.same_sites.is_empty() {
+                let _ = writeln!(out, "{:<26} same sites as {}", "", a.same_sites.join(", "));
+            }
+            if !a.divergent.is_empty() {
+                let list: Vec<String> = a.divergent.iter().map(|d| d.to_string()).collect();
+                let _ = writeln!(out, "{:<26} divergent flanks at {}", "", list.join(", "));
+            }
         }
     }
     if !r.coclusters.is_empty() {
@@ -1730,6 +2227,12 @@ fn architecture_json(r: &ProteinReport) -> serde_json::Value {
     serde_json::json!({
         "protein": r.accession, "name": r.name, "length": r.length, "disorder": r.disorder_track,
         "cassettes": cassettes, "similarities": similarities,
+        "arrays": r.arrays.iter().map(|a| serde_json::json!({
+            "class": a.class, "start": a.start, "end": a.end, "kind": a.kind(),
+            "sites": a.sites.iter().map(|s| [s.start, s.end]).collect::<Vec<_>>(), "gaps": a.gaps,
+            "spacing": a.spacing, "flank_information": a.flank_information, "flank_p": a.flank_p,
+            "flank_logo": a.flank_logo, "divergent": a.divergent, "in_repeats": a.in_repeats, "same_sites": a.same_sites,
+        })).collect::<Vec<_>>(),
         "tracts": r.tracts.iter().map(|t| serde_json::json!({"start": t.start, "end": t.end, "residues": t.residues, "name": t.name()})).collect::<Vec<_>>(), "coiled_coils": coils, "clusters": clusters,
     })
 }
@@ -1747,7 +2250,11 @@ fn write_json<'a>(
             .find(|x| x.id.contains(&r.accession))
             .unwrap();
         let seq = record.sequence.as_bytes();
-        if !r.cassettes.is_empty() || !r.coiled_coils.is_empty() || !r.tracts.is_empty() {
+        if !r.cassettes.is_empty()
+            || !r.coiled_coils.is_empty()
+            || !r.tracts.is_empty()
+            || !r.arrays.is_empty()
+        {
             std::fs::write(
                 format!("{dir}/{}_architecture.json", r.name),
                 serde_json::to_string_pretty(&architecture_json(r)).unwrap(),

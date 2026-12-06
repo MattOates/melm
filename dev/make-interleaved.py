@@ -8,6 +8,16 @@ def mutate(unit, rate=0.1):
 A = "YSPTSPS"            # period 7, CTD-like
 B = "DPFGSAKSDEE"        # period 11, DPF-like
 C = "KPAFSFGAK"          # period 9, FG-like
+def indel(unit, rate=0.1):
+    """Substitutions plus an insertion or deletion of 1-3 residues"""
+    u = list(mutate(unit, rate))
+    k = rng.randint(1, 3)
+    i = rng.randrange(len(u))
+    if rng.random() < 0.5:
+        u[i:i] = list(filler(k))
+    else:
+        del u[i:i + k]
+    return "".join(u)
 def block(unit, n): return "".join(mutate(unit) for _ in range(n))
 proteins = {
     # 1. blocks with linkers: A B A B
@@ -24,6 +34,10 @@ proteins = {
     "SYN6_MIXED": filler(80) + "".join(mutate(A if t == "a" else "YKPEKPE", 0.05) for t in "aaababaabbabba") + filler(80),
     # 7. different-length units in an irregular order: A(7) and B(11)
     "SYN7_MIXED_LENGTHS": filler(80) + "".join(mutate(A if t == "a" else B, 0.05) for t in "aaababaabbabba") + filler(80),
+    # 8. units with indels of 1-3 residues: lengths vary 8-14 around 11
+    "SYN8_INDELS": filler(80) + "".join(indel("DPFKSAEPLTG") for _ in range(9)) + filler(80),
+    # 9. a motif array: DPF at variable spacing (5-40) in random filler
+    "SYN9_MOTIF_ARRAY": filler(80) + "".join("DPF" + filler(rng.choice([3, 4, 9, 12, 15, 22, 35])) for _ in range(14)) + filler(80),
 }
 for name, seq in proteins.items():
     print(f">sp|{name}|{name}\n{seq}")
