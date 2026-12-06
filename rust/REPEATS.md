@@ -291,6 +291,10 @@ A motif cluster (landing strip) is an array when all of these hold:
 - its median gap is at most 30 residues;
 - fewer than half its sites lie in repeats.
 
+The sites themselves must be mostly predicted disordered. A cluster
+spanning folded domains can otherwise pass on its average: CAC1A's
+`FLGLF` sites in its transmembrane helices did.
+
 Each array is described by:
 
 - **Spacing**: regular, in close runs separated by longer gaps (e.g. DPF
@@ -304,6 +308,51 @@ Each array is described by:
   rest.
 - **Shared sites**: classes whose arrays mostly share sites are listed
   once ("same sites as ...").
+- **Structural context** (`src/context.rs`): whether the physico-chemistry
+  around the sites is conserved even where the residues are not. The
+  per-residue tracks are Kyte-Doolittle hydropathy, charge, helix
+  propensity (Pace & Scholtz), strand propensity (Chou & Fasman), Pro/Gly
+  and predicted disorder, standardised over the protein. Each is averaged
+  in 2 bins of 4 residues either side of each site. The dispersion between
+  sites (mean squared difference of these profiles over all pairs) is
+  compared with 200 draws of random anchor points in the same stretch.
+  Two leaks had to be closed to keep the test honest:
+  - smoothing spread the motif's own residues into its flanks;
+  - random anchors' flanks often hold other sites while real sites'
+    flanks never do.
+
+  The profiles are therefore unsmoothed bin averages, and all sites'
+  residues are masked to the protein mean. On background flanks the test
+  then calls p ≤ 0.05 at about the nominal rate.
+
+Together these give the classification:
+
+| | motifs | sequence | structure |
+|---|---|---|---|
+| **repeat cassette** | repeat in phase | units align | aligned with the units |
+| **array: structural context conserved, sequence not** | repeat | flanks not conserved | conserved |
+| **array: flanking sequence conserved** | repeat | flanks conserved | either |
+| **array: motif only** | repeat | not conserved | not conserved: selective maintenance in disorder |
+
+For cassettes, structure is not tested separately. Propensities computed
+from the same residues that align would agree by construction, so a real
+test needs structure from outside the sequence (e.g. AlphaFold pLDDT or
+secondary structure, imported per residue as disorder scores are).
+
+On the ELM proteins there are 87 arrays with mostly disordered sites:
+
+| class | arrays |
+|---|---|
+| motif only | 71 |
+| flanking sequence conserved, structural context not | 13 |
+| flanking sequence and structural context conserved | 2 (ANK2's Pin1 sites, an RGG array) |
+| structural context conserved, sequence not | 1 (YEN1's Cdc14 SPxK sites) |
+
+YEN1's sites have hydrophobic/basic flanks around varied residues
+(`[ILVM][KR]S SPLK R..[ILVM]`); Yen1 is a known Cdc14 substrate. The RGG
+array (Q6T6K0, `GEGGYR GGRGG`, every 11 residues) is really a sequence
+repeat. The tract rule took it because it is more than half glycine, so
+the rule could do with exempting tracts whose unit carries an in-phase ELM.
 
 Arrays appear in a report section and the linear summary, in the JSON, and
 in the plot as a dark blue cluster span. On the ELM proteins, **114 arrays

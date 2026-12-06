@@ -18,7 +18,7 @@
 use std::collections::HashMap;
 
 /// Kyte-Doolittle hydropathy
-fn kyte_doolittle(residue: u8) -> Option<f64> {
+pub fn kyte_doolittle(residue: u8) -> Option<f64> {
     Some(match residue.to_ascii_uppercase() {
         b'I' => 4.5,
         b'V' => 4.2,

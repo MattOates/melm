@@ -258,14 +258,24 @@ struct MotifArray {
     in_repeats: f64,
     /// Other classes whose array is on mostly the same sites
     same_sites: Vec<String>,
+    /// Structural context (propensity tracks around the sites): dispersion
+    /// between sites, at random anchors, and p
+    structure_dispersion: f64,
+    structure_null: f64,
+    structure_p: f64,
 }
 
 impl MotifArray {
+    /// Sequence of the flanks conserved, structural context conserved
     fn kind(&self) -> &'static str {
-        if self.flank_p <= ARRAY_FLANK_P {
-            "motif with conserved flanks"
-        } else {
-            "motif only (flanks not conserved)"
+        match (
+            self.flank_p <= ARRAY_FLANK_P,
+            self.structure_p <= ARRAY_FLANK_P,
+        ) {
+            (true, true) => "motif, flanking sequence and structural context conserved",
+            (false, true) => "motif and structural context conserved, sequence not",
+            (true, false) => "motif and flanking sequence conserved, structural context not",
+            (false, false) => "motif only (neither flanking sequence nor structure conserved)",
         }
     }
 }
@@ -330,11 +340,23 @@ fn mean_information(cols: &[Vec<usize>], bg: &[f64; 20]) -> f64 {
 
 fn motif_array(
     seq: &[u8],
+    dis: &[f64],
+    tracks: &[Vec<f64>],
     cl: &ClusterReport,
     repeats: &[CassetteReport],
     rng: &mut Rng,
 ) -> Option<MotifArray> {
     if cl.sites.len() < MIN_ARRAY_SITES || cl.cluster.score < ARRAY_MIN_SCORE {
+        return None;
+    }
+    // The sites themselves must be in disorder (a cluster spanning folded
+    // domains, e.g. transmembrane helices, can pass on its average)
+    let disordered_sites = cl
+        .sites
+        .iter()
+        .filter(|s| disorder::fraction_disordered(dis, s.start, s.end) >= 0.5)
+        .count();
+    if 2 * disordered_sites < cl.sites.len() {
         return None;
     }
     let in_repeats = cl
@@ -382,6 +404,10 @@ fn motif_array(
         }
     }
     let flank_p = (hits + 1) as f64 / (trials + 1) as f64;
+    // Structural context: propensity tracks in 2 bins of 4 residues each
+    // side of each site
+    let (structure_dispersion, structure_null, structure_p) =
+        melm::context::conserved(tracks, &anchors, lo, hi, 2, rng, 200);
     // Consensus: a residue at half the column, a pair of like residues at
     // 60%, else x
     let groups: [&[u8]; 6] = [b"DE", b"KR", b"ST", b"NQ", b"ILVM", b"FYW"];
@@ -482,6 +508,9 @@ fn motif_array(
         divergent,
         in_repeats,
         same_sites: Vec::new(),
+        structure_dispersion,
+        structure_null,
+        structure_p,
     })
 }
 
@@ -1323,10 +1352,11 @@ fn analyse(
 
     // Motif-anchored arrays
     let mut array_rng = Rng::new(rng.next_u64());
+    let tracks = melm::context::tracks(seq, &dis);
     report.arrays = report
         .clusters
         .iter()
-        .filter_map(|cl| motif_array(seq, cl, &report.cassettes, &mut array_rng))
+        .filter_map(|cl| motif_array(seq, &dis, &tracks, cl, &report.cassettes, &mut array_rng))
         .collect();
     // Classes whose patterns match the same residues: one array, listed once
     let mut k = 0;
@@ -2047,16 +2077,24 @@ fn render(r: &ProteinReport) -> String {
         for a in &r.arrays {
             let _ = writeln!(
                 out,
-                "{:<26} {:>5}-{:<5} {:>2} sites, {}; {} (flank information {:.2} bits, p {:.3}); {:.0}% of sites in repeats",
+                "{:<26} {:>5}-{:<5} {:>2} sites, {}; {:.0}% of sites in repeats",
                 a.class,
                 a.start,
                 a.end,
                 a.sites.len(),
                 a.spacing,
+                a.in_repeats * 100.0
+            );
+            let _ = writeln!(
+                out,
+                "{:<26} {}: flanking sequence {:.2} bits (p {:.3}), structural context dispersion {:.2} vs {:.2} at random (p {:.3})",
+                "",
                 a.kind(),
                 a.flank_information,
                 a.flank_p,
-                a.in_repeats * 100.0
+                a.structure_dispersion,
+                a.structure_null,
+                a.structure_p
             );
             let _ = writeln!(out, "{:<26} flanks: {}", "", a.flank_logo);
             if !a.same_sites.is_empty() {
@@ -2232,6 +2270,7 @@ fn architecture_json(r: &ProteinReport) -> serde_json::Value {
             "sites": a.sites.iter().map(|s| [s.start, s.end]).collect::<Vec<_>>(), "gaps": a.gaps,
             "spacing": a.spacing, "flank_information": a.flank_information, "flank_p": a.flank_p,
             "flank_logo": a.flank_logo, "divergent": a.divergent, "in_repeats": a.in_repeats, "same_sites": a.same_sites,
+            "structure_dispersion": a.structure_dispersion, "structure_null": a.structure_null, "structure_p": a.structure_p,
         })).collect::<Vec<_>>(),
         "tracts": r.tracts.iter().map(|t| serde_json::json!({"start": t.start, "end": t.end, "residues": t.residues, "name": t.name()})).collect::<Vec<_>>(), "coiled_coils": coils, "clusters": clusters,
     })

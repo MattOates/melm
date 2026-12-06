@@ -224,7 +224,9 @@ def plot_architecture(doc, path, region=None):
         array = next((a for a in doc.get("arrays", []) if cl["class"] in [a["class"]] + a.get("same_sites", [])), None)
         ax.plot([max(cl["start"], lo), min(cl["end"], hi)], [y, y], color="#1f4e9c" if array else "#999999", linewidth=4 if array else 2.5, solid_capstyle="butt")
         if array:
-            short = "array, conserved flanks" if array["flank_p"] <= 0.05 else "array, motif only"
+            seq_ok, struct_ok = array["flank_p"] <= 0.05, array.get("structure_p", 1) <= 0.05
+            short = "array: " + {(True, True): "sequence + structure conserved", (False, True): "structure conserved, sequence not",
+                                 (True, False): "flanking sequence conserved", (False, False): "motif only"}[(seq_ok, struct_ok)]
             ax.text(max(cl["start"], lo), y + 0.26, short, ha="left", va="bottom", fontsize=6, color="#1f4e9c")
         for start, end in cl["sites"]:
             if inside(start, end):
