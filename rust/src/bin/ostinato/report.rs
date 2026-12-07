@@ -34,7 +34,7 @@ use melm::cassettes::{self, AlignSettings, MotifInCassette, MotifKind, UnitTypes
 use melm::clusters::{best_cluster, sites, Cluster, Site};
 use melm::library::{default_library_path, Library};
 use melm::repeats::{self, block_shuffle, periodogram, Matrix, Settings};
-use melm::stats::{self, PatternModel, Rng};
+use melm::stats::{self, PatternModel, Rng, Sig};
 use melm::{disorder, fasta};
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -47,7 +47,9 @@ const MIN_Z: f32 = 4.0;
 const BLOCK: usize = 40;
 const MAX_SPAN: usize = 1500;
 const MIN_CLUSTER_SITES: usize = 3;
-const CLUSTER_P: f64 = 0.05;
+/// Block shuffles for clusters: --shuffles at first (49), tenfold more
+/// while any candidate is extreme, up to this many, then extrapolated
+const CLUSTER_MAX_SHUFFLES: usize = 999;
 const CLUSTER_SCORE: f64 = 2.0;
 const COILED_COIL: f64 = 0.25;
 const DISORDERED: f64 = 0.5;
@@ -64,11 +66,26 @@ const GROUP_SIMILARITY: f64 = 0.5;
 const SEED_FRACTION: f32 = 0.8;
 /// Seeds are grown by gapped alignment up to this many periods each side
 const GROW_REACH: usize = 3;
-/// A repeat's gapped alignment must beat shuffles by this z (20 shuffles)
-const GAPPED_Z: f64 = 4.0;
+/// Gapped alignment test of each grown seed: 20 shuffles, tenfold more
+/// while extreme, up to this many, then the tail extrapolated
 const GAPPED_SHUFFLES: usize = 20;
-/// Unit subtypes are reported at this permutation p-value
-const SUBTYPE_P: f64 = 0.01;
+/// Shuffles per candidate period when choosing a seed's period
+const PERIOD_SCREEN_SHUFFLES: usize = 20;
+const GAPPED_MAX_SHUFFLES: usize = 500;
+/// Alignment work (residues x period) allowed per gapped test: long-period
+/// candidates draw fewer shuffles and lean on the extrapolated tail
+const GAPPED_WORK: usize = 2_000_000;
+
+fn gapped_max(residues: usize, period: usize) -> usize {
+    (GAPPED_WORK / (residues * period).max(1)).clamp(2 * stats::ENOUGH, GAPPED_MAX_SHUFFLES)
+}
+/// Seeds go on to pass 2 at this p (permissive); the run's FDR decides
+const REPEAT_PREFILTER_P: f64 = 0.05;
+/// Calls are made at this false discovery rate in every family of tests
+const FDR: f64 = 0.05;
+/// Unit subtypes go on to pass 2 (and a grown alignment is prepared) at
+/// this p; the run's FDR decides
+const SUBTYPE_PREFILTER_P: f64 = 0.05;
 /// Width of the architecture schematic in characters
 const SCHEMATIC_WIDTH: usize = 100;
 
@@ -82,8 +99,8 @@ struct Options {
     include_ordered: bool,
     /// Report repeats that carry no ELM motif too
     all_repeats: bool,
-    /// Search space for E-values and the false discovery rate (number of
-    /// tests); by default the number made in the run (-Z, as in HMMER)
+    /// Search space for E-values and the false discovery rate: a number of
+    /// sequences, as HMMER's -Z (by default the sequences in the run)
     search_space: Option<usize>,
     /// Most scrambles per charge test before the tail is extrapolated
     max_scrambles: usize,
@@ -139,7 +156,7 @@ fn parse_args(args: Vec<String>) -> Options {
                 i += 1;
             }
             "-Z" | "--search-space" => {
-                o.search_space = Some(value(i).parse().expect("-Z N (number of tests)"));
+                o.search_space = Some(value(i).parse().expect("-Z N (number of sequences)"));
                 i += 1;
             }
             other => o.input = other.to_string(),
@@ -196,14 +213,42 @@ struct CassetteReport {
     composite: Option<Composite>,
     /// Unit subtypes (significant or not), in an irregular order if `composite` is None
     types: Option<UnitTypes>,
+    /// Repeat acceptance: the gapped alignment against shuffles
+    repeat: Sig,
+    /// Unit subtypes at the base period, and sub-units of the base period
+    /// alternating (a composite the periodogram already chose)
+    types_sig: Sig,
+    composite_sig: Sig,
+    /// Pass 1's alternatives, chosen between in pass 2
+    alternatives: Option<Alternatives>,
+    /// Motif placements in the chosen alignment, each with its phase test
+    placements: Vec<(MotifInCassette, f64, Sig)>,
 }
+
+/// What pass 1 computes for a repeat, for pass 2 to choose from: the base
+/// alignment, and if its units fall into regular subtypes, the alignment
+/// grown to the pattern
+struct Alternatives {
+    base: cassettes::Alignment,
+    base_types: Option<UnitTypes>,
+    base_motifs: Vec<(MotifInCassette, f64)>,
+    subunits: Option<cassettes::SubUnits>,
+    grown: Option<Grown>,
+}
+
+/// An alignment grown to a composite unit, its subtypes and motifs
+type Grown = (
+    cassettes::Alignment,
+    Option<UnitTypes>,
+    Vec<(MotifInCassette, f64)>,
+);
 
 /// A unit made of `parts` sub-units of `sub_period` with regular subtypes
 struct Composite {
     sub_period: usize,
     parts: usize,
     pattern: String,
-    p: f64,
+    sig: Sig,
     /// How it was found: the cassette grown from the sub-period, or the
     /// periodogram's period realigned at a fraction
     grown: bool,
@@ -230,9 +275,9 @@ impl CassetteReport {
 
     /// Significant subtypes in an irregular order (AAABABAABB)
     fn mixed(&self) -> Option<&UnitTypes> {
-        self.types
-            .as_ref()
-            .filter(|t| t.p <= SUBTYPE_P && t.regular.is_none() && self.composite.is_none())
+        self.types.as_ref().filter(|t| {
+            self.types_sig.called(FDR) && t.regular.is_none() && self.composite.is_none()
+        })
     }
 }
 
@@ -255,6 +300,8 @@ struct ClusterReport {
     relation: String,
     cassette: Option<String>,
     spacing_periods: Option<f64>,
+    /// The block-shuffle test of the cluster, with its run-wide E and q
+    sig: Sig,
 }
 
 /// An ELM class held at many sites at variable spacing, where the sequence
@@ -269,10 +316,11 @@ struct MotifArray {
     /// Mean information (bits) of the flank columns, and the chance of as
     /// much at random anchor points in the same stretch
     flank_information: f64,
-    flank_p: f64,
+    flank: Sig,
     /// Flank consensus: 6 residues before, the motif, 6 after
     flank_logo: String,
-    /// Sites whose flanks are unlike the others
+    /// Sites whose flanks are unlike the others (shown when the flanking
+    /// sequence is called as repeated)
     divergent: Vec<usize>,
     /// Fraction of the sites inside repeats
     in_repeats: f64,
@@ -282,17 +330,17 @@ struct MotifArray {
     /// between sites, at random anchors, and p
     structure_dispersion: f64,
     structure_null: f64,
-    structure_p: f64,
+    structure: Sig,
+    /// Whether the array is reported (pass 2: its cluster is called, fewer
+    /// than half its sites are in repeats, not folded into another class)
+    reported: bool,
 }
 
 impl MotifArray {
     /// Whether the flanking sequence and the structural context repeat
     /// across the copies (within this protein, not between species)
     fn kind(&self) -> &'static str {
-        match (
-            self.flank_p <= ARRAY_FLANK_P,
-            self.structure_p <= ARRAY_FLANK_P,
-        ) {
+        match (self.flank.called(FDR), self.structure.called(FDR)) {
             (true, true) => "motif, flanking sequence and structural context repeat across copies",
             (false, true) => "motif and structural context repeat across copies, sequence does not",
             (true, false) => {
@@ -329,7 +377,10 @@ const MAX_ARRAY_GAP: usize = 30;
 /// (Poisson tail p ≤ 1e-5): short patterns that composition alone makes
 /// common (S/T-P, RR/KR, SG) cluster weakly everywhere in disorder
 const ARRAY_MIN_SCORE: f64 = 5.0;
-const ARRAY_FLANK_P: f64 = 0.05;
+/// Array tests: random anchors drawn 200 at first, tenfold more while
+/// extreme, up to this many, then the tail extrapolated
+const ARRAY_FIRST: usize = 200;
+const ARRAY_MAX: usize = 20000;
 
 /// Flank columns (FLANK before the start, FLANK after the end) of sites
 /// anchored at (start, end): residue indices per column
@@ -384,7 +435,6 @@ fn motif_array(
     dis: &[f64],
     tracks: &[Vec<f64>],
     cl: &ClusterReport,
-    repeats: &[CassetteReport],
     rng: &mut Rng,
 ) -> Option<MotifArray> {
     if cl.sites.len() < MIN_ARRAY_SITES || cl.cluster.score < ARRAY_MIN_SCORE {
@@ -398,19 +448,6 @@ fn motif_array(
         .filter(|s| disorder::fraction_disordered(dis, s.start, s.end) >= 0.5)
         .count();
     if 2 * disordered_sites < cl.sites.len() {
-        return None;
-    }
-    let in_repeats = cl
-        .sites
-        .iter()
-        .filter(|s| {
-            repeats
-                .iter()
-                .any(|c| c.kind != CassetteKind::Structured && c.start <= s.start && s.end <= c.end)
-        })
-        .count() as f64
-        / cl.sites.len() as f64;
-    if in_repeats >= 0.5 {
         return None;
     }
     let mut gaps_sorted: Vec<usize> = cl
@@ -429,9 +466,7 @@ fn motif_array(
     // Null: as many anchors placed at random in the same stretch, with the
     // sites' own lengths
     let (lo, hi) = (cl.cluster.start, cl.cluster.end);
-    let trials = 200;
-    let mut hits = 0;
-    for _ in 0..trials {
+    let flank_test = stats::permutation_p(observed, ARRAY_FIRST, ARRAY_MAX, || {
         let random: Vec<(usize, usize)> = cl
             .sites
             .iter()
@@ -440,15 +475,14 @@ fn motif_array(
                 (start, start + (s.end - s.start))
             })
             .collect();
-        if mean_information(&flank_columns(seq, &random), &bg) >= observed {
-            hits += 1;
-        }
-    }
-    let flank_p = (hits + 1) as f64 / (trials + 1) as f64;
+        mean_information(&flank_columns(seq, &random), &bg)
+    });
+    let flank_p = flank_test.p;
     // Structural context: propensity tracks in 2 bins of 4 residues each
     // side of each site
-    let (structure_dispersion, structure_null, structure_p) =
-        melm::context::shared(tracks, &anchors, lo, hi, 2, rng, 200);
+    let (structure_dispersion, structure_null, structure_test) =
+        melm::context::shared(tracks, &anchors, lo, hi, 2, rng, ARRAY_FIRST, ARRAY_MAX);
+    let structure_p = structure_test.p;
     // Consensus: a residue at half the column, a pair of like residues at
     // 60%, else x
     let groups: [&[u8]; 6] = [b"DE", b"KR", b"ST", b"NQ", b"ILVM", b"FYW"];
@@ -499,16 +533,12 @@ fn motif_array(
     let sd = (site_scores.iter().map(|x| (x - mean).powi(2)).sum::<f64>()
         / site_scores.len() as f64)
         .sqrt();
-    let divergent = if flank_p <= ARRAY_FLANK_P {
-        anchors
-            .iter()
-            .zip(&site_scores)
-            .filter(|(_, &x)| x < mean - 1.5 * sd)
-            .map(|(a, _)| a.0)
-            .collect()
-    } else {
-        Vec::new()
-    };
+    let divergent = anchors
+        .iter()
+        .zip(&site_scores)
+        .filter(|(_, &x)| x < mean - 1.5 * sd)
+        .map(|(a, _)| a.0)
+        .collect();
     let gaps: Vec<usize> = cl
         .sites
         .windows(2)
@@ -544,14 +574,15 @@ fn motif_array(
         gaps,
         spacing,
         flank_information: observed,
-        flank_p,
+        flank: Sig::new(flank_p),
         flank_logo,
         divergent,
-        in_repeats,
+        in_repeats: 0.0,
         same_sites: Vec::new(),
         structure_dispersion,
         structure_null,
-        structure_p,
+        structure: Sig::new(structure_p),
+        reported: false,
     })
 }
 
@@ -581,6 +612,10 @@ struct ProteinReport {
     /// Periodic charge patterns (charge alphabet periodogram), with whether
     /// a sequence repeat or tract covers most of them
     charge_repeats: Vec<(repeats::Region, bool)>,
+    /// Tests in the repeat family that did not go on (pass 1 prefilter or
+    /// overlap resolution), and the same for the cluster family
+    repeat_rejected: Vec<Sig>,
+    cluster_rejected: Vec<Sig>,
 }
 
 struct Tract {
@@ -652,6 +687,11 @@ fn arrangement(pattern: &str) -> &'static str {
     } else {
         "interleaved"
     }
+}
+
+/// A test's significance for display: p, E and q
+fn sig_text(s: &Sig) -> String {
+    format!("p {:.1e}, E {}, q {:.3}", s.p, evalue(s.e), s.q)
 }
 
 /// An E-value for display: two decimals down to 0.01, scientific below
@@ -788,42 +828,146 @@ pub fn run(args: Vec<String>) {
     });
     let mut reports = reports.into_inner().unwrap();
     reports.sort_by_key(|r| r.0);
-    // E-values and false discovery rate for the charge calls, over the
-    // search space (-Z, else the regions tested in this run): one family
-    // for clustering, one for the acidic/basic arrangement
-    let (blocks_p, arrangement_p): (Vec<f64>, Vec<f64>) = reports
-        .iter()
-        .flat_map(|r| r.1.charge_patterns.iter())
-        .map(|p| (p.blocks_p, p.arrangement_p()))
-        .unzip();
-    let tested = blocks_p.len();
-    let space = o.search_space.unwrap_or(tested).max(tested);
-    let (blocks_q, arrangement_q) = (
-        stats::benjamini_hochberg_over(&blocks_p, space),
-        stats::benjamini_hochberg_over(&arrangement_p, space),
+    // Run-wide significance. Every call is made at a false discovery rate
+    // within its family of tests, with E-values over the search space (the
+    // sequences in this run, or -Z sequences as in HMMER).
+    let sequences = records.len();
+    let z = o.search_space;
+    let mut summary: Vec<(&str, usize, usize, usize)> = Vec::new();
+    let mut family = |label: &'static str, mut sigs: Vec<&mut Sig>| {
+        stats::assign_family(&mut sigs, sequences, z);
+        let called = sigs.iter().filter(|s| s.called(FDR)).count();
+        let e = sigs.iter().filter(|s| s.e <= CHARGE_E).count();
+        summary.push((label, sigs.len(), called, e));
+    };
+    // Stage A: families that don't depend on other calls
+    family(
+        "repeats (gapped alignment)",
+        reports
+            .iter_mut()
+            .flat_map(|(_, r)| {
+                r.cassettes
+                    .iter_mut()
+                    .map(|c| &mut c.repeat)
+                    .chain(r.repeat_rejected.iter_mut())
+            })
+            .collect(),
+    );
+    family(
+        "unit subtypes",
+        reports
+            .iter_mut()
+            .flat_map(|(_, r)| {
+                r.cassettes
+                    .iter_mut()
+                    .filter(|c| {
+                        c.alternatives
+                            .as_ref()
+                            .is_some_and(|a| a.base_types.is_some())
+                    })
+                    .map(|c| &mut c.types_sig)
+            })
+            .collect(),
+    );
+    family(
+        "composite units",
+        reports
+            .iter_mut()
+            .flat_map(|(_, r)| {
+                r.cassettes
+                    .iter_mut()
+                    .filter(|c| {
+                        c.alternatives
+                            .as_ref()
+                            .is_some_and(|a| a.subunits.is_some())
+                    })
+                    .map(|c| &mut c.composite_sig)
+            })
+            .collect(),
+    );
+    family(
+        "motif clusters (block shuffles)",
+        reports
+            .iter_mut()
+            .flat_map(|(_, r)| {
+                r.clusters
+                    .iter_mut()
+                    .map(|c| &mut c.sig)
+                    .chain(r.cluster_rejected.iter_mut())
+            })
+            .collect(),
+    );
+    family(
+        "array flanking sequence",
+        reports
+            .iter_mut()
+            .flat_map(|(_, r)| r.arrays.iter_mut().map(|a| &mut a.flank))
+            .collect(),
+    );
+    family(
+        "array structural context",
+        reports
+            .iter_mut()
+            .flat_map(|(_, r)| r.arrays.iter_mut().map(|a| &mut a.structure))
+            .collect(),
+    );
+    // Charge: two families, held as plain fields on the patterns
+    let mut blocks: Vec<Sig> = Vec::new();
+    let mut arranged: Vec<Sig> = Vec::new();
+    for (_, r) in reports.iter() {
+        for p in &r.charge_patterns {
+            blocks.push(Sig::new(p.blocks_p));
+            arranged.push(Sig::new(p.arrangement_p()));
+        }
+    }
+    family("charge blocks clustered", blocks.iter_mut().collect());
+    family(
+        "charge blocks arranged (acidic/basic)",
+        arranged.iter_mut().collect(),
     );
     let mut k = 0;
     for (_, r) in reports.iter_mut() {
         for p in r.charge_patterns.iter_mut() {
-            p.blocks_q = blocks_q[k];
-            p.arrangement_q = arrangement_q[k];
-            p.blocks_e = p.blocks_p * space as f64;
-            p.arrangement_e = p.arrangement_p() * space as f64;
+            p.blocks_e = blocks[k].e;
+            p.blocks_q = blocks[k].q;
+            p.arrangement_e = arranged[k].e;
+            p.arrangement_q = arranged[k].q;
             k += 1;
         }
     }
-    if tested > 0 {
-        let called = |q: &[f64]| q.iter().filter(|&&x| x <= CHARGE_Q).count();
-        let e_called = |p: &[f64]| p.iter().filter(|&&x| x * space as f64 <= CHARGE_E).count();
-        eprintln!(
-            "Charge patterning: {tested} disordered regions tested, search space {space}{}; clustered into blocks: {} at FDR {CHARGE_Q}, {} at E <= {CHARGE_E}; acidic/basic arranged: {} at FDR, {} at E",
-            if o.search_space.is_some() { " (-Z)" } else { "" },
-            called(&blocks_q),
-            e_called(&blocks_p),
-            called(&arrangement_q),
-            e_called(&arrangement_p)
-        );
+    // Pass 2a: drop repeats not called, choose alignments, place motifs
+    for (_, r) in reports.iter_mut() {
+        choose(r);
     }
+    // Stage B: the phase family, over the chosen placements
+    family(
+        "motif phase in cassettes",
+        reports
+            .iter_mut()
+            .flat_map(|(_, r)| {
+                r.cassettes.iter_mut().flat_map(|c| {
+                    c.placements
+                        .iter_mut()
+                        .filter(|p| p.0.testable())
+                        .map(|p| &mut p.2)
+                })
+            })
+            .collect(),
+    );
+    // Pass 2b: every decision that follows from the calls
+    for (k, r) in reports.iter_mut() {
+        finalize(r, records[*k].sequence.as_bytes(), &matrix, &o);
+    }
+    eprintln!(
+        "Search space: {}; calls at FDR {FDR} (E <= {CHARGE_E} in brackets):",
+        z.map_or(format!("{sequences} sequences (this run)"), |z| format!(
+            "{z} sequences (-Z)"
+        ))
+    );
+    for (label, tests, called, e) in &summary {
+        eprintln!("  {label:<40} {tests:>6} tests, {called:>5} called ({e})");
+    }
+
     for (_, r) in &reports {
         print!("{}", render(r));
     }
@@ -905,6 +1049,8 @@ fn analyse(
         arrays: Vec::new(),
         charge_patterns: Vec::new(),
         charge_repeats: Vec::new(),
+        repeat_rejected: Vec::new(),
+        cluster_rejected: Vec::new(),
     };
     if len == 0 {
         return report;
@@ -967,7 +1113,11 @@ fn analyse(
                 ));
             }
         }
-        out.sort_by_key(|h: &(String, usize, char, String)| h.1);
+        out.sort_by(
+            |a: &(String, usize, char, String), b: &(String, usize, char, String)| {
+                a.1.cmp(&b.1).then(a.0.cmp(&b.0))
+            },
+        );
         out
     };
     for cc in cassettes::coiled_coils(seq, HEPTAD_WINDOW, heptad_threshold, MIN_COILED_COIL) {
@@ -994,7 +1144,7 @@ fn analyse(
             .bytes()
             .fold(7u64, |h, b| h.wrapping_mul(31).wrapping_add(b as u64)),
     );
-    let mut candidates: Vec<(repeats::Region, f64)> = Vec::new();
+    let mut candidates: Vec<(repeats::Region, f64, Sig)> = Vec::new();
     for seed in repeats::regions(&p, &best, threshold * SEED_FRACTION, 5, TOLERANCE) {
         let residues = &seq[seed.start - 1..seed.end];
         // Tracts: shuffling a homopolymer changes nothing, so they're taken
@@ -1015,57 +1165,82 @@ fn analyse(
         // beats shuffles most (quick screen, then a full test)
         let low = ((seed.period as f64 * 0.75).floor() as usize).max(4);
         let high = (seed.period as f64 * 1.25).ceil() as usize;
-        let mut best_fit: Option<(usize, usize, usize, f64)> = None;
-        for period in low..=high {
-            let (start, end) = cassettes::grow(
-                seq,
-                1,
-                len,
-                (seed.start, seed.end),
-                period,
-                GROW_REACH,
-                matrix,
-                &align_settings,
-            )
-            .unwrap_or((seed.start, seed.end));
-            if ((end - start + 1) as f64) < 1.5 * period as f64 {
+        // Choose the period on the seed region itself, so every candidate
+        // is judged on the same residues (growing first would favour the
+        // period that happened to grow furthest), then grow at it
+        let seed_residues = &seq[seed.start - 1..seed.end];
+        let mut best_period: Option<(usize, f64)> = None;
+        // Periods 5% apart (every period for short ones), plus the seed's
+        let step = (seed.period / 20).max(1);
+        let mut periods: Vec<usize> = (low..=high).step_by(step).collect();
+        if !periods.contains(&seed.period) {
+            periods.push(seed.period);
+        }
+        let tried = periods.len();
+        for period in periods {
+            if (seed_residues.len() as f64) < 1.5 * period as f64 {
                 continue;
             }
-            // Growth only extends: the seed itself is evidence of a repeat
-            let (start, end) = (start.min(seed.start), end.max(seed.end));
+            // Screened on its own random stream, so the choice of period
+            // doesn't drift with how many draws other tests took
+            let mut screen = Rng::new(
+                (seed.start as u64) << 32 ^ (period as u64) << 16 ^ record.sequence.len() as u64,
+            );
             let z = cassettes::gapped_z(
-                &seq[start - 1..end],
+                seed_residues,
                 period,
                 matrix,
                 &align_settings,
-                &mut rng,
-                6,
+                &mut screen,
+                PERIOD_SCREEN_SHUFFLES,
             );
-            // The quick screen is noisy: the seed's own period wins unless
-            // another is clearly better
-            let z_rank = if period == seed.period { z + 2.0 } else { z };
-            if best_fit.map_or(true, |b| z_rank > b.3) {
-                best_fit = Some((start, end, period, z_rank));
+            if std::env::var_os("MELM_DEBUG").is_some() {
+                eprintln!("  screen p{period} {}-{} z {z:.1}", seed.start, seed.end);
+            }
+            // The seed's own period wins unless another is clearly better
+            let z_rank = if period == seed.period { z + 1.0 } else { z };
+            if best_period.map_or(true, |b| z_rank > b.1) {
+                best_period = Some((period, z_rank));
             }
         }
-        let Some((start, end, period, _)) = best_fit else {
+        let Some((period, _)) = best_period else {
             continue;
         };
-        let z = cassettes::gapped_z(
+        let (start, end) = cassettes::grow(
+            seq,
+            1,
+            len,
+            (seed.start, seed.end),
+            period,
+            GROW_REACH,
+            matrix,
+            &align_settings,
+        )
+        .unwrap_or((seed.start, seed.end));
+        // Growth only extends: the seed itself is evidence of a repeat
+        let (start, end) = (start.min(seed.start), end.max(seed.end));
+        let Some(test) = cassettes::gapped_test(
             &seq[start - 1..end],
             period,
             matrix,
             &align_settings,
             &mut rng,
             GAPPED_SHUFFLES,
-        );
+            gapped_max(end - start + 1, period),
+        ) else {
+            continue;
+        };
+        // The best of the periods tried: Bonferroni for the choice
+        let sig = Sig::new((test.p.p * tried as f64).min(1.0));
         if std::env::var_os("MELM_DEBUG").is_some() {
             eprintln!(
-                "{name} seed {}-{} p{} z{:.1} -> grown {start}-{end} p{period} gapped z {z:.1}",
-                seed.start, seed.end, seed.period, seed.max_z
+                "{name} seed {}-{} p{} z{:.1} -> grown {start}-{end} p{period} gapped z {:.1} p {:.2e}",
+                seed.start, seed.end, seed.period, seed.max_z, test.z, sig.p
             );
         }
-        if z >= GAPPED_Z {
+        // Every seed tested is a test in the repeat family; candidates go on
+        // (permissively) to pass 2, which calls them at the run's FDR
+        if sig.p <= REPEAT_PREFILTER_P {
             candidates.push((
                 repeats::Region {
                     start,
@@ -1073,40 +1248,48 @@ fn analyse(
                     period,
                     max_z: seed.max_z,
                 },
-                z,
+                test.z,
+                sig,
             ));
+        } else {
+            report.repeat_rejected.push(sig);
         }
     }
     // Overlapping candidates: the higher gapped z wins, except that one of a
     // similar period (within 30%) is merged in when the union scores at
     // least as well (one array whose seeds were split by length variants)
     candidates.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
-    let mut accepted: Vec<(repeats::Region, f64)> = Vec::new();
-    for (r, z) in candidates {
+    let mut accepted: Vec<(repeats::Region, f64, Sig)> = Vec::new();
+    for (r, z, sig) in candidates {
         let shared = |a: &repeats::Region| {
             (r.end.min(a.end) as i64 - r.start.max(a.start) as i64 + 1).max(0) as f64
         };
-        let Some(k) = accepted.iter().position(|(a, _)| {
+        let Some(k) = accepted.iter().position(|(a, _, _)| {
             shared(a) > 0.2 * (r.end - r.start + 1).min(a.end - a.start + 1) as f64
         }) else {
-            accepted.push((r, z));
+            accepted.push((r, z, sig));
             continue;
         };
+        // Overlapping a better candidate: tested, not kept on its own
+        report.repeat_rejected.push(sig);
         let a = &accepted[k].0;
         let ratio = r.period.max(a.period) as f64 / r.period.min(a.period) as f64;
         if ratio <= 1.3 {
             let (start, end) = (a.start.min(r.start), a.end.max(r.end));
             if (start, end) != (a.start, a.end) {
-                let union = cassettes::gapped_z(
+                let union = cassettes::gapped_test(
                     &seq[start - 1..end],
                     a.period,
                     matrix,
                     &align_settings,
                     &mut rng,
                     GAPPED_SHUFFLES,
+                    gapped_max(end - start + 1, a.period),
                 );
-                if union >= accepted[k].1 {
+                if let Some(u) = union.filter(|u| u.z >= accepted[k].1) {
                     let max_z = a.max_z.max(r.max_z);
+                    // The union keeps the better of the two p-values' tests
+                    let sig = Sig::new(u.p.p.max(accepted[k].2.p.min(sig.p)));
                     accepted[k] = (
                         repeats::Region {
                             start,
@@ -1114,7 +1297,8 @@ fn analyse(
                             period: a.period,
                             max_z,
                         },
-                        union,
+                        u.z,
+                        sig,
                     );
                 }
             }
@@ -1122,16 +1306,17 @@ fn analyse(
     }
     // A merge can make accepted regions overlap: keep the better of any pair
     accepted.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
-    let mut kept: Vec<(repeats::Region, f64)> = Vec::new();
-    for (r, z) in accepted {
+    let mut kept: Vec<(repeats::Region, f64, Sig)> = Vec::new();
+    for (r, z, sig) in accepted {
         let shared = |a: &repeats::Region| {
             (r.end.min(a.end) as i64 - r.start.max(a.start) as i64 + 1).max(0) as f64
         };
-        if !kept
-            .iter()
-            .any(|(a, _)| shared(a) > 0.2 * (r.end - r.start + 1).min(a.end - a.start + 1) as f64)
-        {
-            kept.push((r, z));
+        if !kept.iter().any(|(a, _, _)| {
+            shared(a) > 0.2 * (r.end - r.start + 1).min(a.end - a.start + 1) as f64
+        }) {
+            kept.push((r, z, sig));
+        } else {
+            report.repeat_rejected.push(sig);
         }
     }
     // Small overlaps between neighbours are split at their midpoint
@@ -1146,7 +1331,7 @@ fn analyse(
     }
     let mut accepted = kept;
     accepted.sort_by_key(|a| a.0.start);
-    for (region, gapped) in accepted {
+    for (region, gapped, repeat_sig) in accepted {
         let residues = &seq[region.start - 1..region.end];
         if let Some(tract) = low_complexity(region.start, residues, region.period) {
             report.tracts.push(tract);
@@ -1189,6 +1374,11 @@ fn analyse(
             gapped_z: gapped,
             composite: None,
             types: None,
+            repeat: repeat_sig,
+            types_sig: Sig::default(),
+            composite_sig: Sig::default(),
+            alternatives: None,
+            placements: Vec::new(),
         };
         if kind == CassetteKind::Structured && !o.include_ordered {
             report.cassettes.push(c);
@@ -1197,120 +1387,61 @@ fn analyse(
         if kind == CassetteKind::CoiledCoil {
             c.heptad_sites = heptad_sites(region.start, region.end, register);
         }
-        let aligned = cassettes::align(
+        // Pass 1: the base alignment, and if its units fall into a regular
+        // pattern of subtypes, the alignment grown to the pattern; unit
+        // subtypes and sub-units tested; motifs placed in each. Pass 2
+        // chooses from run-wide calls.
+        if let Some(base) = cassettes::align(
             residues,
             region.start,
             region.period,
             matrix,
             &AlignSettings::default(),
-        )
-        .map(|alignment| {
-            // Units in a regular pattern of subtypes (abab): grow the
-            // cassette's unit to the pattern, since the variation between
-            // units is what's of interest
-            let types = cassettes::unit_types(&alignment, residues);
-            if let Some(t) = types.as_ref().filter(|t| t.p <= SUBTYPE_P) {
-                if let Some(m) = t.regular {
-                    if let Some(grown) = cassettes::align(
+        ) {
+            let base_types = cassettes::unit_types(&base, residues);
+            let grown = base_types
+                .as_ref()
+                .filter(|t| t.p <= SUBTYPE_PREFILTER_P)
+                .and_then(|t| t.regular)
+                .and_then(|m| {
+                    cassettes::align(
                         residues,
                         region.start,
                         m * region.period,
                         matrix,
                         &AlignSettings::default(),
-                    ) {
-                        let composite = Composite {
-                            sub_period: region.period,
-                            parts: m,
-                            pattern: t.pattern.clone(),
-                            p: t.p,
-                            grown: true,
-                        };
-                        let types = cassettes::unit_types(&grown, residues);
-                        return (grown, Some(composite), types);
-                    }
-                }
-            }
-            // Or the periodogram's period may already be the composite
-            let composite = cassettes::sub_units(
+                    )
+                })
+                .map(|g| {
+                    let types = cassettes::unit_types(&g, residues);
+                    let motifs = place_motifs(&g, &site_spans, &mut |c: &str| {
+                        cumulative_for(c, model_caches)
+                    });
+                    (g, types, motifs)
+                });
+            let subunits = cassettes::sub_units(
                 residues,
                 region.start,
                 region.period,
                 matrix,
                 &AlignSettings::default(),
-            )
-            .filter(|s| s.alternation.p <= SUBTYPE_P)
-            .map(|s| Composite {
-                sub_period: s.sub_period,
-                parts: s.alternation.k,
-                pattern: s.alternation.pattern.clone(),
-                p: s.alternation.p,
-                grown: false,
-            });
-            (alignment, composite, types)
-        });
-        if let Some((alignment, composite, types)) = aligned {
-            c.period = alignment.period;
-            c.composite = composite;
-            c.types = types;
-            let mut motifs = Vec::new();
-            // A cassette is of interest only if it has at least two
-            // complete units and an ELM class in phase with the unit
-            let mut elm_bearing = false;
-            for (class, spans) in &site_spans {
-                let Some(m) = cassettes::motif_in_cassette(class, spans, &alignment) else {
-                    continue;
-                };
-                let cum = cumulative_for(class, model_caches);
-                let first = alignment.units.first().unwrap().start;
-                let last = alignment.units.last().unwrap().end;
-                let expected = cum[last] - cum[first - 1];
-                // Keep what's informative: motifs in phase with the unit,
-                // and one-offs or scattered sites that chance doesn't explain
-                let surprising =
-                    melm::clusters::ln_poisson_upper_tail(m.sites.len(), expected) < (0.05f64).ln();
-                let keep = match m.kind {
-                    MotifKind::Periodic | MotifKind::Degenerate | MotifKind::Variant => true,
-                    MotifKind::UnitSpecific => expected < 0.2 || surprising,
-                    MotifKind::Scattered => surprising,
-                };
-                elm_bearing |= matches!(
-                    m.kind,
-                    MotifKind::Periodic | MotifKind::Degenerate | MotifKind::Variant
-                );
-                if keep {
-                    motifs.push((m, expected));
-                }
-            }
-            motifs.sort_by(|a, b| {
-                let rank = |m: &MotifInCassette| match m.kind {
-                    MotifKind::Periodic => 0,
-                    MotifKind::Degenerate => 1,
-                    MotifKind::Variant => 2,
-                    MotifKind::Scattered => 3,
-                    MotifKind::UnitSpecific => 4,
-                };
-                (rank(&a.0), a.0.phase_p.partial_cmp(&b.0.phase_p).unwrap())
-                    .partial_cmp(&(rank(&b.0), std::cmp::Ordering::Equal))
-                    .unwrap()
-                    .then(a.0.class.cmp(&b.0.class))
-            });
-            let shown: Vec<MotifInCassette> = motifs.iter().map(|m| m.0.clone()).collect();
-            c.cartoon = cassettes::cartoon(&alignment, seq, &shown, 40);
-            c.motifs = motifs;
-            c.alignment = Some(alignment);
-            c.elm_bearing = elm_bearing && c.alignment.as_ref().unwrap().full_units() >= 2;
-        }
-        // Repeats without an in-phase ELM class are still reported, as
-        // plain repeats: no motif table, groups or subtypes
-        c.analysed = c.elm_bearing || (o.all_repeats && c.alignment.is_some());
-        if !c.analysed && c.kind != CassetteKind::Structured {
-            c.composite = None;
-            c.types = None;
-            c.cartoon.clear();
-            c.label = format!(
-                "r{}",
-                report.cassettes.iter().filter(|x| x.plain()).count() + 1
             );
+            c.types_sig = base_types
+                .as_ref()
+                .map_or(Sig::default(), |t| Sig::new(t.p));
+            c.composite_sig = subunits
+                .as_ref()
+                .map_or(Sig::default(), |su| Sig::new(su.alternation.p));
+            let base_motifs = place_motifs(&base, &site_spans, &mut |c: &str| {
+                cumulative_for(c, model_caches)
+            });
+            c.alternatives = Some(Alternatives {
+                base,
+                base_types,
+                base_motifs,
+                subunits,
+                grown,
+            });
         }
         report.cassettes.push(c);
     }
@@ -1332,35 +1463,58 @@ fn analyse(
             }
         }
     }
-    let mut beaten: HashMap<&str, u32> = HashMap::new();
+    // In a fixed order, so the random streams below are reproducible
+    observed.sort_by(|a, b| a.0.cmp(&b.0));
+    // Block shuffles of the whole protein, shared by every class: 49 at
+    // first, tenfold more while any candidate is still extreme, then each
+    // class's tail extrapolated past the draws
+    let mut null: HashMap<&str, Vec<f64>> = observed
+        .iter()
+        .map(|(c, _, _)| (c.as_str(), Vec::new()))
+        .collect();
     let mut rng = Rng::new(record.sequence.len() as u64 * 7919 + 1);
-    for _ in 0..o.shuffles {
-        let shuffled = block_shuffle(seq, BLOCK, &mut rng);
-        let text = String::from_utf8_lossy(&shuffled);
-        let mut sb: HashMap<String, Vec<(usize, usize)>> = HashMap::new();
-        for a in assigner.assign(caches, &text, &Regions::default()) {
-            sb.entry(a.elm).or_default().push((a.start, a.end));
-        }
-        for (class, cl, _) in &observed {
-            let Some(m) = sb.get(class) else { continue };
-            let s = sites(m);
-            if s.len() < MIN_CLUSTER_SITES {
-                continue;
+    let mut target = o.shuffles.max(1) as usize;
+    let mut drawn = 0usize;
+    // Only the candidate classes need re-matching in the shuffles
+    let wanted: std::collections::HashSet<&str> =
+        observed.iter().map(|(c, _, _)| c.as_str()).collect();
+    while !observed.is_empty() {
+        while drawn < target {
+            let shuffled = block_shuffle(seq, BLOCK, &mut rng);
+            let text = String::from_utf8_lossy(&shuffled);
+            let mut sb: HashMap<String, Vec<(usize, usize)>> = HashMap::new();
+            for a in assigner.assign_only(caches, &text, &Regions::default(), &wanted) {
+                sb.entry(a.elm).or_default().push((a.start, a.end));
             }
-            let cum = cumulative_for(class, model_caches);
-            if best_cluster(&s, &cum, MIN_CLUSTER_SITES, MAX_SPAN)
-                .is_some_and(|b| b.score >= cl.score)
-            {
-                *beaten.entry(class.as_str()).or_default() += 1;
+            for (class, _, _) in &observed {
+                let score = sb
+                    .get(class)
+                    .map(|m| sites(m))
+                    .filter(|s| s.len() >= MIN_CLUSTER_SITES)
+                    .and_then(|s| {
+                        let cum = cumulative_for(class, model_caches);
+                        best_cluster(&s, &cum, MIN_CLUSTER_SITES, MAX_SPAN)
+                    })
+                    .map_or(0.0, |b| b.score);
+                null.get_mut(class.as_str()).unwrap().push(score);
             }
+            drawn += 1;
         }
+        let unresolved = observed.iter().any(|(class, cl, _)| {
+            null[class.as_str()]
+                .iter()
+                .filter(|&&v| v >= cl.score)
+                .count()
+                < stats::ENOUGH
+        });
+        if !unresolved || target >= CLUSTER_MAX_SHUFFLES {
+            break;
+        }
+        target = (target * 10 + 9).min(CLUSTER_MAX_SHUFFLES);
     }
     for (class, cl, class_sites) in &observed {
-        let p_block =
-            (1.0 + *beaten.get(class.as_str()).unwrap_or(&0) as f64) / (1.0 + o.shuffles as f64);
-        if p_block > CLUSTER_P {
-            continue;
-        }
+        let p_block = stats::chord_tail(&null[class.as_str()], cl.score, stats::ENOUGH);
+        let sig = Sig::new(p_block);
         let dfrac = disorder::fraction_disordered(&dis, cl.start, cl.end);
         let in_coiled_coil = report
             .coiled_coils
@@ -1371,76 +1525,9 @@ fn analyse(
             && stats::windowed_complexity(&seq[cl.start - 1..cl.end], 40) >= FOLDED_COMPLEXITY
             && !o.include_ordered
         {
+            // Tested, but in folded sequence: not a candidate
+            report.cluster_rejected.push(sig);
             continue;
-        }
-        // Relation to cassettes: the one it overlaps most
-        let mut relation = "landing strip, no sequence repeat".to_string();
-        let mut cassette = None;
-        let mut spacing_periods = None;
-        let span = (cl.end - cl.start + 1) as f64;
-        let contained: Vec<String> = report
-            .cassettes
-            .iter()
-            .filter(|c| {
-                (c.kind != CassetteKind::Structured || o.include_ordered)
-                    && c.start >= cl.start
-                    && c.end <= cl.end
-            })
-            .map(|c| {
-                if c.plain() {
-                    format!("plain repeat {}", c.label)
-                } else {
-                    format!("cassette {}", c.id)
-                }
-            })
-            .collect();
-        if !contained.is_empty() {
-            relation = format!("landing strip containing {}", contained.join(", "));
-        }
-        if let Some((c, overlap)) = report
-            .cassettes
-            .iter()
-            .filter(|c| c.kind != CassetteKind::Structured || o.include_ordered)
-            .map(|c| {
-                (
-                    c,
-                    (cl.end.min(c.end) as f64 - cl.start.max(c.start) as f64 + 1.0).max(0.0) / span,
-                )
-            })
-            .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap())
-        {
-            if overlap >= 0.2 {
-                cassette = Some(c.id.clone());
-                spacing_periods = Some(cl.mean_spacing / c.period as f64);
-                let in_phase = c
-                    .motifs
-                    .iter()
-                    .find(|m| &m.0.class == class)
-                    .map(|m| m.0.kind);
-                relation = match in_phase {
-                    Some(MotifKind::Periodic) if overlap >= 0.5 => {
-                        format!("in cassette, in phase ({:.0}% inside)", overlap * 100.0)
-                    }
-                    Some(MotifKind::Degenerate) if overlap >= 0.5 => format!(
-                        "in cassette, in phase in some units ({:.0}% inside)",
-                        overlap * 100.0
-                    ),
-                    Some(MotifKind::Variant) if overlap >= 0.5 => format!(
-                        "in cassette, in phase in a unit variant ({:.0}% inside)",
-                        overlap * 100.0
-                    ),
-                    _ if !contained.is_empty() => relation.clone(),
-                    _ => format!(
-                        "partly in {}, not in phase ({:.0}% inside)",
-                        if c.plain() {
-                            "plain repeat"
-                        } else {
-                            "cassette"
-                        },
-                        overlap * 100.0
-                    ),
-                };
-            }
         }
         report.clusters.push(ClusterReport {
             class: class.clone(),
@@ -1448,54 +1535,30 @@ fn analyse(
             sites: class_sites[cl.first..=cl.last].to_vec(),
             p_block,
             disorder: dfrac,
-            relation,
-            cassette,
-            spacing_periods,
+            relation: String::new(),
+            cassette: None,
+            spacing_periods: None,
+            sig,
         });
     }
-    report
-        .clusters
-        .sort_by(|a, b| b.cluster.score.partial_cmp(&a.cluster.score).unwrap());
-    for cc in report.coiled_coils.iter_mut() {
-        cc.clusters = report
-            .clusters
-            .iter()
-            .filter(|cl| cl.cluster.start <= cc.end && cc.start <= cl.cluster.end)
-            .map(|cl| format!("{} {}-{}", cl.class, cl.cluster.start, cl.cluster.end))
-            .collect();
-    }
+    report.clusters.sort_by(|a, b| {
+        b.cluster
+            .score
+            .partial_cmp(&a.cluster.score)
+            .unwrap()
+            .then(a.class.cmp(&b.class))
+            .then(a.cluster.start.cmp(&b.cluster.start))
+    });
 
-    // Motif-anchored arrays
+    // Motif-anchored arrays: tested for every candidate cluster; pass 2
+    // reports those whose cluster is called and that repeats don't explain
     let mut array_rng = Rng::new(rng.next_u64());
     let tracks = melm::context::tracks(seq, &dis);
     report.arrays = report
         .clusters
         .iter()
-        .filter_map(|cl| motif_array(seq, &dis, &tracks, cl, &report.cassettes, &mut array_rng))
+        .filter_map(|cl| motif_array(seq, &dis, &tracks, cl, &mut array_rng))
         .collect();
-    // Classes whose patterns match the same residues: one array, listed once
-    let mut k = 0;
-    while k < report.arrays.len() {
-        let mut j = k + 1;
-        while j < report.arrays.len() {
-            let (a, b) = (&report.arrays[k], &report.arrays[j]);
-            let shared = b
-                .sites
-                .iter()
-                .filter(|s| a.sites.iter().any(|t| s.start <= t.end && t.start <= s.end))
-                .count();
-            if 2 * shared >= b.sites.len().min(a.sites.len())
-                && b.start <= a.end
-                && a.start <= b.end
-            {
-                let b = report.arrays.remove(j);
-                report.arrays[k].same_sites.push(b.class);
-            } else {
-                j += 1;
-            }
-        }
-        k += 1;
-    }
 
     // Charge patterning: blocks and their alternation in each disordered
     // region, and periodic charge patterns
@@ -1523,6 +1586,257 @@ fn analyse(
         5,
         TOLERANCE,
     ) {
+        // Whether a sequence repeat covers it is settled in pass 2
+        report.charge_repeats.push((r, false));
+    }
+
+    report.disorder_track = dis;
+    let _ = library;
+    report
+}
+
+/// Pass 2a, after the run-wide calls on repeats, unit subtypes and
+/// sub-units: drop repeats not called, choose each cassette's alignment
+/// (grown to a composite unit when its subtypes are called and regular),
+/// and attach a phase test to each motif placement
+fn choose(report: &mut ProteinReport) {
+    report.cassettes.retain(|c| c.repeat.called(FDR));
+    for c in report.cassettes.iter_mut() {
+        let Some(alt) = c.alternatives.take() else {
+            continue;
+        };
+        let regular = alt.base_types.as_ref().and_then(|t| t.regular);
+        let motifs = match (regular, alt.grown) {
+            (Some(parts), Some((grown, grown_types, grown_motifs))) if c.types_sig.called(FDR) => {
+                let t = alt.base_types.as_ref().unwrap();
+                c.composite = Some(Composite {
+                    sub_period: alt.base.period,
+                    parts,
+                    pattern: t.pattern.clone(),
+                    sig: c.types_sig,
+                    grown: true,
+                });
+                c.period = grown.period;
+                c.types = grown_types;
+                c.alignment = Some(grown);
+                grown_motifs
+            }
+            _ => {
+                if c.composite_sig.called(FDR) {
+                    c.composite = alt.subunits.as_ref().map(|su| Composite {
+                        sub_period: su.sub_period,
+                        parts: su.alternation.k,
+                        pattern: su.alternation.pattern.clone(),
+                        sig: c.composite_sig,
+                        grown: false,
+                    });
+                }
+                c.period = alt.base.period;
+                c.types = alt.base_types;
+                c.alignment = Some(alt.base);
+                alt.base_motifs
+            }
+        };
+        c.placements = motifs
+            .into_iter()
+            .map(|(m, e)| {
+                let sig = Sig::new(if m.testable() { m.phase_p } else { 1.0 });
+                (m, e, sig)
+            })
+            .collect();
+    }
+}
+
+/// Pass 2b, after the run-wide phase calls: motif kinds, the ELM cassette
+/// criterion, labels, cluster calls and their relations to the repeats,
+/// arrays, co-clustering and groups
+fn finalize(report: &mut ProteinReport, seq: &[u8], matrix: &Matrix, o: &Options) {
+    let name = report.name.clone();
+    let mut plain = 0;
+    for (k, c) in report.cassettes.iter_mut().enumerate() {
+        c.id = format!("{name}:C{}", k + 1);
+        if let Some(alignment) = &c.alignment {
+            let mut elm_bearing = false;
+            let mut motifs = Vec::new();
+            for (m, expected, sig) in c.placements.iter_mut() {
+                m.reclassify(sig.called(FDR));
+                elm_bearing |= matches!(
+                    m.kind,
+                    MotifKind::Periodic | MotifKind::Degenerate | MotifKind::Variant
+                );
+                // Keep what's informative: motifs in phase with the unit, and
+                // one-offs or scattered sites that chance doesn't explain
+                let surprising = melm::clusters::ln_poisson_upper_tail(m.sites.len(), *expected)
+                    < (0.05f64).ln();
+                let keep = match m.kind {
+                    MotifKind::Periodic | MotifKind::Degenerate | MotifKind::Variant => true,
+                    MotifKind::UnitSpecific => *expected < 0.2 || surprising,
+                    MotifKind::Scattered => surprising,
+                };
+                if keep {
+                    motifs.push((m.clone(), *expected));
+                }
+            }
+            motifs.sort_by(|a, b| {
+                let rank = |m: &MotifInCassette| match m.kind {
+                    MotifKind::Periodic => 0,
+                    MotifKind::Degenerate => 1,
+                    MotifKind::Variant => 2,
+                    MotifKind::Scattered => 3,
+                    MotifKind::UnitSpecific => 4,
+                };
+                rank(&a.0)
+                    .cmp(&rank(&b.0))
+                    .then(a.0.phase_p.partial_cmp(&b.0.phase_p).unwrap())
+                    .then(a.0.class.cmp(&b.0.class))
+            });
+            let shown: Vec<MotifInCassette> = motifs.iter().map(|m| m.0.clone()).collect();
+            c.cartoon = cassettes::cartoon(alignment, seq, &shown, 40);
+            c.motifs = motifs;
+            c.elm_bearing = elm_bearing && alignment.full_units() >= 2;
+        }
+        // Repeats without an in-phase ELM class are reported as plain
+        // repeats: no motif table, groups or subtypes
+        c.analysed = c.elm_bearing || (o.all_repeats && c.alignment.is_some());
+        if !c.analysed && c.kind != CassetteKind::Structured {
+            c.composite = None;
+            c.types = None;
+            c.cartoon.clear();
+            plain += 1;
+            c.label = format!("r{plain}");
+        }
+    }
+
+    // Clusters called at the run's FDR, related to the repeats
+    report.clusters.retain(|cl| cl.sig.called(FDR));
+    for cl in report.clusters.iter_mut() {
+        let mut relation = "landing strip, no sequence repeat".to_string();
+        let span = (cl.cluster.end - cl.cluster.start + 1) as f64;
+        let contained: Vec<String> = report
+            .cassettes
+            .iter()
+            .filter(|c| {
+                (c.kind != CassetteKind::Structured || o.include_ordered)
+                    && c.start >= cl.cluster.start
+                    && c.end <= cl.cluster.end
+            })
+            .map(|c| {
+                if c.plain() {
+                    format!("plain repeat {}", c.label)
+                } else {
+                    format!("cassette {}", c.id)
+                }
+            })
+            .collect();
+        if !contained.is_empty() {
+            relation = format!("landing strip containing {}", contained.join(", "));
+        }
+        if let Some((c, overlap)) = report
+            .cassettes
+            .iter()
+            .filter(|c| c.kind != CassetteKind::Structured || o.include_ordered)
+            .map(|c| {
+                (
+                    c,
+                    (cl.cluster.end.min(c.end) as f64 - cl.cluster.start.max(c.start) as f64 + 1.0)
+                        .max(0.0)
+                        / span,
+                )
+            })
+            .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap())
+        {
+            if overlap >= 0.2 {
+                cl.cassette = Some(c.id.clone());
+                cl.spacing_periods = Some(cl.cluster.mean_spacing / c.period as f64);
+                let in_phase = c
+                    .motifs
+                    .iter()
+                    .find(|m| m.0.class == cl.class)
+                    .map(|m| m.0.kind);
+                relation = match in_phase {
+                    Some(MotifKind::Periodic) if overlap >= 0.5 => {
+                        format!("in cassette, in phase ({:.0}% inside)", overlap * 100.0)
+                    }
+                    Some(MotifKind::Degenerate) if overlap >= 0.5 => {
+                        format!(
+                            "in cassette, in phase in some units ({:.0}% inside)",
+                            overlap * 100.0
+                        )
+                    }
+                    Some(MotifKind::Variant) if overlap >= 0.5 => {
+                        format!(
+                            "in cassette, in phase in a unit variant ({:.0}% inside)",
+                            overlap * 100.0
+                        )
+                    }
+                    _ if !contained.is_empty() => relation.clone(),
+                    _ => format!(
+                        "partly in {}, not in phase ({:.0}% inside)",
+                        if c.plain() {
+                            "plain repeat"
+                        } else {
+                            "cassette"
+                        },
+                        overlap * 100.0
+                    ),
+                };
+            }
+        }
+        cl.relation = relation;
+    }
+    for cc in report.coiled_coils.iter_mut() {
+        cc.clusters = report
+            .clusters
+            .iter()
+            .filter(|cl| cl.cluster.start <= cc.end && cc.start <= cl.cluster.end)
+            .map(|cl| format!("{} {}-{}", cl.class, cl.cluster.start, cl.cluster.end))
+            .collect();
+    }
+
+    // Arrays: their cluster called, and not explained by the repeats
+    for a in report.arrays.iter_mut() {
+        let called = report.clusters.iter().any(|cl| {
+            cl.class == a.class && cl.cluster.start == a.start && cl.cluster.end == a.end
+        });
+        a.in_repeats = a
+            .sites
+            .iter()
+            .filter(|s| {
+                report.cassettes.iter().any(|c| {
+                    c.kind != CassetteKind::Structured && c.start <= s.start && s.end <= c.end
+                })
+            })
+            .count() as f64
+            / a.sites.len().max(1) as f64;
+        a.reported = called && a.in_repeats < 0.5;
+    }
+    report.arrays.retain(|a| a.reported);
+    // Classes whose patterns match the same residues: one array, listed once
+    let mut k = 0;
+    while k < report.arrays.len() {
+        let mut j = k + 1;
+        while j < report.arrays.len() {
+            let (a, b) = (&report.arrays[k], &report.arrays[j]);
+            let shared = b
+                .sites
+                .iter()
+                .filter(|s| a.sites.iter().any(|t| s.start <= t.end && t.start <= s.end))
+                .count();
+            if 2 * shared >= b.sites.len().min(a.sites.len())
+                && b.start <= a.end
+                && a.start <= b.end
+            {
+                let b = report.arrays.remove(j);
+                report.arrays[k].same_sites.push(b.class);
+            } else {
+                j += 1;
+            }
+        }
+        k += 1;
+    }
+
+    // Periodic charge: does a sequence repeat or tract cover it?
+    for (r, sequence_repeat) in report.charge_repeats.iter_mut() {
         let covered = (r.start..=r.end)
             .filter(|&pos| {
                 report
@@ -1532,12 +1846,12 @@ fn analyse(
                     || report.tracts.iter().any(|t| t.start <= pos && pos <= t.end)
             })
             .count();
-        let sequence_repeat = 2 * covered > r.end - r.start;
-        report.charge_repeats.push((r, sequence_repeat));
+        *sequence_repeat = 2 * covered > r.end - r.start;
     }
 
     // Co-clustering: overlapping clusters of different classes, split by
     // whether their sites share residues (overlapping patterns) or not
+    report.coclusters.clear();
     for i in 0..report.clusters.len() {
         for j in i + 1..report.clusters.len() {
             let (a, b) = (&report.clusters[i], &report.clusters[j]);
@@ -1572,10 +1886,31 @@ fn analyse(
             ));
         }
     }
-    assign_groups(&mut report, matrix);
-    report.disorder_track = dis;
-    let _ = library;
-    report
+    assign_groups(report, matrix);
+}
+
+/// Place every ELM class with sites in an aligned cassette, with the class's
+/// expected sites over the cassette
+fn place_motifs(
+    alignment: &cassettes::Alignment,
+    site_spans: &HashMap<String, Vec<(usize, usize)>>,
+    cumulative: &mut dyn FnMut(&str) -> std::rc::Rc<Vec<f64>>,
+) -> Vec<(MotifInCassette, f64)> {
+    let mut out = Vec::new();
+    let (Some(first), Some(last)) = (alignment.units.first(), alignment.units.last()) else {
+        return out;
+    };
+    let (first, last) = (first.start, last.end);
+    let mut classes: Vec<&String> = site_spans.keys().collect();
+    classes.sort();
+    for class in classes {
+        let Some(m) = cassettes::motif_in_cassette(class, &site_spans[class], alignment) else {
+            continue;
+        };
+        let cum = cumulative(class);
+        out.push((m, cum[last] - cum[first - 1]));
+    }
+    out
 }
 
 /// Group a protein's aligned cassettes into groups by unit profile
@@ -2088,17 +2423,17 @@ fn render(r: &ProteinReport) -> String {
         let a = c.alignment.as_ref().unwrap();
         let _ = writeln!(
             out,
-            "\n--- Cassette {} [{}] {}-{}: {}, period {} (periodogram z {:.1}, gapped alignment z {:.1}), {} units, {:.0}% predicted disordered, complexity {:.2}, heptad score {:.2}",
-            c.id, c.label, c.start, c.end, c.kind.label(), c.period, c.max_z, c.gapped_z, a.units.len(), c.disorder * 100.0, c.complexity, c.heptad
+            "\n--- Cassette {} [{}] {}-{}: {}, period {} (periodogram z {:.1}; gapped alignment z {:.1}, {}), {} units, {:.0}% predicted disordered, complexity {:.2}, heptad score {:.2}",
+            c.id, c.label, c.start, c.end, c.kind.label(), c.period, c.max_z, c.gapped_z, sig_text(&c.repeat), a.units.len(), c.disorder * 100.0, c.complexity, c.heptad
         );
         if let Some(k) = &c.composite {
             let _ = writeln!(
                 out,
-                "Composite unit: {} sub-units of period {}, subtypes {} (p {:.3}){}",
+                "Composite unit: {} sub-units of period {}, subtypes {} ({}){}",
                 k.parts,
                 k.sub_period,
                 short(&k.pattern),
-                k.p,
+                sig_text(&k.sig),
                 if k.grown {
                     "; cassette grown from the sub-unit"
                 } else {
@@ -2109,12 +2444,16 @@ fn render(r: &ProteinReport) -> String {
         if let Some(t) = &c.types {
             let _ = writeln!(
                 out,
-                "Unit subtypes: {} types, {} (silhouette {:.2}, p {:.3}){}",
+                "Unit subtypes: {} types, {} (silhouette {:.2}{}){}",
                 t.types,
                 short(&t.pattern),
                 t.silhouette,
-                t.p,
-                if t.p > SUBTYPE_P {
+                if c.composite.as_ref().is_some_and(|k| k.grown) {
+                    String::new()
+                } else {
+                    format!(", {}", sig_text(&c.types_sig))
+                },
+                if !c.types_sig.called(FDR) {
                     ": not significant"
                 } else if t.regular.is_some() {
                     ": regular"
@@ -2225,20 +2564,20 @@ fn render(r: &ProteinReport) -> String {
     if !r.clusters.is_empty() {
         let _ = writeln!(
             out,
-            "\n--- Motif clusters (block-shuffle p ≤ {CLUSTER_P}, mostly disordered)"
+            "\n--- Motif clusters (block shuffles; called at FDR {FDR} over the run; mostly disordered)"
         );
         for cl in &r.clusters {
             let c = &cl.cluster;
             let _ = writeln!(
                 out,
-                "{:<26} {:>5}-{:<5} {:>2} sites (expected {:.2}) score {:>5.1} p {:.2}  spacing {:.1}±{:.1}{}  {}",
+                "{:<26} {:>5}-{:<5} {:>2} sites (expected {:.2}) score {:>5.1} {}  spacing {:.1}±{:.1}{}  {}",
                 cl.class,
                 c.start,
                 c.end,
                 c.sites,
                 c.expected,
                 c.score,
-                cl.p_block,
+                sig_text(&cl.sig),
                 c.mean_spacing,
                 c.spacing_sd,
                 cl.spacing_periods.map_or(String::new(), |s| format!(" ({s:.2} periods)")),
@@ -2264,20 +2603,20 @@ fn render(r: &ProteinReport) -> String {
             );
             let _ = writeln!(
                 out,
-                "{:<26} {}: flanking sequence shared {:.2} bits (p {:.3}), structural context spread {:.2} vs {:.2} at random positions (p {:.3})",
+                "{:<26} {}: flanking sequence shared {:.2} bits ({}), structural context spread {:.2} vs {:.2} at random positions ({})",
                 "",
                 a.kind(),
                 a.flank_information,
-                a.flank_p,
+                sig_text(&a.flank),
                 a.structure_dispersion,
                 a.structure_null,
-                a.structure_p
+                sig_text(&a.structure)
             );
             let _ = writeln!(out, "{:<26} flanks: {}", "", a.flank_logo);
             if !a.same_sites.is_empty() {
                 let _ = writeln!(out, "{:<26} same sites as {}", "", a.same_sites.join(", "));
             }
-            if !a.divergent.is_empty() {
+            if !a.divergent.is_empty() && a.flank.called(FDR) {
                 let list: Vec<String> = a.divergent.iter().map(|d| d.to_string()).collect();
                 let _ = writeln!(out, "{:<26} divergent flanks at {}", "", list.join(", "));
             }
@@ -2482,7 +2821,7 @@ fn architecture_json(r: &ProteinReport) -> serde_json::Value {
         .iter()
         .map(|c| {
             let composite = c.composite.as_ref().map(|k| {
-                serde_json::json!({"sub_period": k.sub_period, "parts": k.parts, "pattern": k.pattern, "p": k.p, "grown": k.grown})
+                serde_json::json!({"sub_period": k.sub_period, "parts": k.parts, "pattern": k.pattern, "p": k.sig.p, "e": k.sig.e, "q": k.sig.q, "grown": k.grown})
             });
             let mixed = c
                 .mixed()
@@ -2527,9 +2866,9 @@ fn architecture_json(r: &ProteinReport) -> serde_json::Value {
         "arrays": r.arrays.iter().map(|a| serde_json::json!({
             "class": a.class, "start": a.start, "end": a.end, "kind": a.kind(),
             "sites": a.sites.iter().map(|s| [s.start, s.end]).collect::<Vec<_>>(), "gaps": a.gaps,
-            "spacing": a.spacing, "flank_information": a.flank_information, "flank_p": a.flank_p,
+            "spacing": a.spacing, "flank_information": a.flank_information, "flank_p": a.flank.p, "flank_e": a.flank.e, "flank_q": a.flank.q,
             "flank_logo": a.flank_logo, "divergent": a.divergent, "in_repeats": a.in_repeats, "same_sites": a.same_sites,
-            "structure_dispersion": a.structure_dispersion, "structure_null": a.structure_null, "structure_p": a.structure_p,
+            "structure_dispersion": a.structure_dispersion, "structure_null": a.structure_null, "structure_p": a.structure.p, "structure_e": a.structure.e, "structure_q": a.structure.q,
         })).collect::<Vec<_>>(),
         "charge_patterns": r.charge_patterns.iter().map(|p| serde_json::json!({
             "start": p.start, "end": p.end, "fcr": p.fcr, "ncpr": p.ncpr,

@@ -397,6 +397,113 @@ On the full ELM set (3 min 50 s on 4 threads, up from 1 min 50 s for the
 gapped tests), there are 141 ELM cassettes in 116 proteins and 258 plain
 repeats.
 
+## Significance throughout: run-wide E-values and false discovery rate
+
+Every call ostinato makes is a test in one of nine families. Each test
+yields a p-value, and each family gets E-values and Benjamini-Hochberg
+q-values over the whole run. Calls are made at q ≤ 0.05.
+
+| family | statistic and null | resolution |
+|---|---|---|
+| repeats | gapped wraparound alignment score of the grown seed against shuffles of its residues; p × periods tried (Bonferroni for picking the best period) | 20 shuffles, up to 500 (fewer for long periods: at most 2 million residue x column cells per test), then extrapolated |
+| unit subtypes | best k-medoids silhouette against residues shuffled among units within each column | 100 shuffles, up to 1,000 |
+| composite units | lag gain against shuffles of the unit order | 200, up to 2,000 |
+| motif clusters | best Poisson cluster score against block shuffles (blocks of 40) of the protein, with the candidate classes re-matched | 49, up to 999 |
+| array flanking sequence | flank information against random anchors in the stretch | 200, up to 20,000 |
+| array structural context | context dispersion against random anchors | 200, up to 20,000 |
+| charge clustered / arranged | block count against full / sign-only scrambles | 200, up to 1,000,000 |
+| motif phase in cassettes | the smaller of the Rayleigh (harmonics 1-3, Bonferroni) and exact same-column p (analytic) | exact |
+
+**Tails.** Beyond the draws, p-values are extrapolated by a chord bound on
+the log survival function, which is conservative for log-concave nulls:
+
+- `stats::geometric_tail` for counts, calibrated in `examples/charge_tail.rs`;
+- `stats::chord_tail` for continuous scores (sums, optima and Gumbel-like
+  maxima).
+
+**Two passes.** Most calls feed others, so the report is built in two
+passes. Pass 1 computes, per protein and in parallel, every test
+permissively:
+
+- every grown seed;
+- for each repeat, both the base alignment and, when its units fall into
+  regular subtypes, the alignment grown to the pattern, each with motifs
+  placed;
+- every candidate cluster;
+- an array test for every candidate strip.
+
+Then, over the run:
+
+1. **Stage A** assigns E and q for repeats, subtypes, composites, clusters,
+   arrays and charge.
+2. **Pass 2a** drops repeats not called, and chooses each cassette's
+   alignment: grown when its subtypes are called and regular, with a
+   composite when its sub-unit test is called.
+3. **Stage B** assigns the phase family over the chosen placements.
+4. **Pass 2b** makes every dependent decision: motif kinds, the ELM cassette
+   criterion, plain or structured labels and ids, cluster calls and their
+   relations to repeats, arrays (cluster called, fewer than half the sites
+   in repeats), co-clustering, groups and charge-repeat coverage.
+
+The report prints p, E and q beside each call, and a per-family summary
+(tests, calls, E ≤ 0.05) goes to stderr.
+
+**Search space.** `-Z N` / `--search-space N` is a number of *sequences*,
+as in HMMER. Each family's tests are scaled by Z / sequences in the run,
+so a small run's E- and q-values are on the scale of the full search,
+e.g. one D2P2 batch.
+
+**Making this work exposed three problems, now fixed.**
+
+- **Period choice.** Comparing candidate periods after growing each one
+  favoured whichever grew furthest (Nsp1 went to period 14, then 21). All
+  periods are now compared on the seed region itself, each on its own
+  random stream, and the winner is grown. Periods are tried 5% apart, so
+  long-period seeds don't cost 75 alignments.
+- **Composites of short halves.** At period 10, SYN8's units were called a
+  composite of two 5-residue "subtypes". Halves of any unit differ, so
+  sub-units must now be at least 6 residues (`MIN_SUB_UNIT`).
+- **Reproducibility.** Cluster candidates came out in hash-map order, so
+  random streams and tie order varied between runs. They are now sorted,
+  and repeated runs give identical output.
+
+**Cost.** The ELM set takes 3 min 15 s on 4 threads, as before. Two
+changes made that possible:
+
+- shuffles re-match only the candidate classes (`Assigner::assign_only`);
+- the gapped tests are capped by alignment work.
+
+**On the 2,728 ELM proteins:**
+
+| family | tests | called (q ≤ 0.05) | E ≤ 0.05 |
+|---|---|---|---|
+| repeats | 1,033 | 697 | 236 |
+| unit subtypes | 144 | 41 | 9 |
+| composite units | 9 | 1 | 1 |
+| motif clusters | 8,829 | 4,624 | 123 |
+| array flanking sequence | 203 | 77 | 47 |
+| array structural context | 203 | 14 | 8 |
+| charge blocks clustered | 6,535 | 14 | 0 |
+| charge blocks arranged | 6,535 | 0 | 0 |
+| motif phase in cassettes | 1,490 | 281 | 98 |
+
+This leaves:
+
+- **83 ELM cassettes** in 70 proteins, down from 141 under per-protein
+  thresholds;
+- **372 plain repeats** and **225 structured repeats**;
+- **84 arrays** in 78 proteins: 72 motif only, 11 with flanking sequence
+  repeated, 1 with sequence and structure;
+- **15 cassettes with interleaved subtypes**, and 2 proteins with
+  interleaved groups.
+
+**The phase test is the limit for short cassettes.** With 3 units, the
+exact same-column test cannot go below about P·(3/P)³. That is 0.019 for
+Phactr1's RPEL triple, which cannot survive an FDR over 1,490 phase tests,
+so the RPEL repeat is now a plain repeat. Its cluster is still called
+(q 0.009). The phase test conditions on the sites being there, and ignores
+how rare the motif is.
+
 ## Charge patterning: a repeat layer in the charge alphabet (prototype)
 
 Lyons et al. 2023 (*Cell* 186:327) showed that MED1's disordered region

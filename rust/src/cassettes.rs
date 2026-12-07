@@ -18,7 +18,7 @@
 //!   position of any site reported.
 
 use crate::repeats::Matrix;
-use crate::stats::{global_composition, Rng, ALPHABET};
+use crate::stats::{global_composition, permutation_p, Rng, ALPHABET};
 use std::f64::consts::PI;
 
 fn index(residue: u8) -> Option<usize> {
@@ -454,6 +454,45 @@ pub struct MotifInCassette {
     pub kind: MotifKind,
     /// Units without the motif (for periodic and degenerate ones)
     pub missing_units: Vec<usize>,
+    /// Units with a site
+    pub units: Vec<usize>,
+    /// Units in the cassette
+    pub n_units: usize,
+}
+
+impl MotifInCassette {
+    /// Whether the phase test applies (at least 3 sites)
+    pub fn testable(&self) -> bool {
+        self.sites.len() >= 3
+    }
+
+    /// Set the kind from a phase call made elsewhere (e.g. at a false
+    /// discovery rate over a whole run)
+    pub fn reclassify(&mut self, coherent: bool) {
+        let coherent = coherent && self.testable();
+        self.kind = kind_of(coherent, self.occupancy, self.units.len(), self.n_units);
+        self.missing_units = if matches!(self.kind, MotifKind::Periodic | MotifKind::Degenerate) {
+            (0..self.n_units)
+                .filter(|u| !self.units.contains(u))
+                .collect()
+        } else {
+            Vec::new()
+        };
+    }
+}
+
+fn kind_of(coherent: bool, occupancy: f64, units_with: usize, n_units: usize) -> MotifKind {
+    if coherent && occupancy >= 0.5 {
+        MotifKind::Periodic
+    } else if coherent && occupancy >= 0.2 {
+        MotifKind::Degenerate
+    } else if coherent && units_with >= 3 {
+        MotifKind::Variant
+    } else if units_with <= 2 && n_units >= 4 {
+        MotifKind::UnitSpecific
+    } else {
+        MotifKind::Scattered
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -572,17 +611,7 @@ pub fn motif_in_cassette(
     // Coherent: significant, or (for short cassettes with few sites, where
     // the test has little power) very tightly phased and nominally significant
     let coherent = inside.len() >= 3 && (phase_p <= 0.01 || (phase_r >= 0.9 && phase_p <= 0.05));
-    let kind = if coherent && occupancy >= 0.5 {
-        MotifKind::Periodic
-    } else if coherent && occupancy >= 0.2 {
-        MotifKind::Degenerate
-    } else if coherent && units.len() >= 3 {
-        MotifKind::Variant
-    } else if units.len() <= 2 && n_units >= 4 {
-        MotifKind::UnitSpecific
-    } else {
-        MotifKind::Scattered
-    };
+    let kind = kind_of(coherent, occupancy, units.len(), n_units);
     let missing_units = if matches!(kind, MotifKind::Periodic | MotifKind::Degenerate) {
         (0..n_units).filter(|u| !units.contains(u)).collect()
     } else {
@@ -605,6 +634,8 @@ pub fn motif_in_cassette(
         relative_conservation,
         kind,
         missing_units,
+        units,
+        n_units,
     })
 }
 
@@ -966,6 +997,11 @@ pub struct SubUnits {
     pub alternation: SuperUnit,
 }
 
+/// Shortest sub-unit a composite may be made of: halves of any unit
+/// differ, and with fewer residues the in-register similarity guard is too
+/// weak to tell variants of one unit from two unrelated halves
+pub const MIN_SUB_UNIT: usize = 6;
+
 /// Realign the region at half and a third of its period, and test whether
 /// the shorter units alternate between subtypes in step with the full unit
 pub fn sub_units(
@@ -976,7 +1012,7 @@ pub fn sub_units(
     settings: &AlignSettings,
 ) -> Option<SubUnits> {
     (2..=3)
-        .filter(|&d| period % d == 0 && period / d >= 4)
+        .filter(|&d| period % d == 0 && period / d >= MIN_SUB_UNIT)
         .filter_map(|d| {
             let q = period / d;
             let a = align(residues, offset, q, matrix, settings)?;
@@ -1023,6 +1059,9 @@ pub struct UnitTypes {
     pub regular: Option<usize>,
     /// Residue frequencies per column for each subtype
     pub profiles: Vec<Vec<[f64; 20]>>,
+    /// Shuffles drawn, and whether p was extrapolated past them
+    pub draws: usize,
+    pub extrapolated: bool,
 }
 
 /// k-medoids clustering of units by distance, best of several starts by
@@ -1157,10 +1196,11 @@ pub fn unit_types(alignment: &Alignment, residues: &[u8]) -> Option<UnitTypes> {
     if k < 2 || observed <= 0.0 {
         return None;
     }
-    let trials = if n > 100 { 20 } else { 100 };
-    let mut hits = 0;
+    // Adaptive: 100 shuffles (20 for long cassettes), tenfold more while
+    // extreme, then the tail extrapolated
+    let (first, max) = if n > 100 { (20, 200) } else { (100, 1000) };
     let mut shuffled = grid.clone();
-    for _ in 0..trials {
+    let test = permutation_p(observed, first, max, || {
         for c in 0..alignment.period {
             let mut col: Vec<Option<usize>> = grid.iter().map(|u| u[c]).collect();
             rng.shuffle(&mut col);
@@ -1168,11 +1208,9 @@ pub fn unit_types(alignment: &Alignment, residues: &[u8]) -> Option<UnitTypes> {
                 u[c] = v;
             }
         }
-        if best_unit_clustering(&shuffled, &mut rng).2 >= observed {
-            hits += 1;
-        }
-    }
-    let p = (hits + 1) as f64 / (trials + 1) as f64;
+        best_unit_clustering(&shuffled, &mut rng).2
+    });
+    let p = test.p;
     // Letters in order of first appearance
     let mut order: Vec<usize> = Vec::new();
     for &l in &label {
@@ -1214,6 +1252,8 @@ pub fn unit_types(alignment: &Alignment, residues: &[u8]) -> Option<UnitTypes> {
         p,
         regular,
         profiles,
+        draws: test.draws,
+        extrapolated: test.extrapolated,
     })
 }
 
@@ -1230,6 +1270,9 @@ pub struct SuperUnit {
     pub p: f64,
     /// Score expected between residues drawn from the cassette's composition
     pub baseline: f64,
+    /// Shuffles drawn, and whether p was extrapolated past them
+    pub draws: usize,
+    pub extrapolated: bool,
     /// How much better neighbouring units score in register (column against
     /// the same column) than shifted against each other: similarity of
     /// position, not just of composition
@@ -1283,18 +1326,15 @@ pub fn unit_subtypes(alignment: &Alignment, residues: &[u8], matrix: &Matrix) ->
     if gain <= 0.0 {
         return None;
     }
-    // Permutation test of the unit order
+    // Permutation test of the unit order: 200 shuffles, tenfold more while
+    // extreme, then the tail extrapolated
     let mut rng = Rng::new(0x5EED + n as u64);
     let mut order = identity.clone();
-    let trials = 200;
-    let mut hits = 0;
-    for _ in 0..trials {
+    let test = permutation_p(gain, 200, 2000, || {
         rng.shuffle(&mut order);
-        if gain_of(&lag_scores(&order), k) >= gain {
-            hits += 1;
-        }
-    }
-    let p = (hits + 1) as f64 / (trials + 1) as f64;
+        gain_of(&lag_scores(&order), k)
+    });
+    let p = test.p;
     let pattern = (0..n).map(|i| (b'a' + (i % k) as u8) as char).collect();
     let mut f = [0.0; 20];
     for a in grid.iter().flatten().flatten() {
@@ -1326,6 +1366,8 @@ pub fn unit_subtypes(alignment: &Alignment, residues: &[u8], matrix: &Matrix) ->
         baseline,
         register_gain,
         pattern,
+        draws: test.draws,
+        extrapolated: test.extrapolated,
     })
 }
 
@@ -1430,6 +1472,55 @@ pub fn grow(
 
 /// How far a region's gapped alignment at `period` beats the same residues
 /// shuffled and aligned the same way: a z-score over `n` shuffles
+/// A region's gapped alignment against shuffles of its residues: the z of
+/// the score against the first batch of shuffles (for ranking candidates)
+/// and a permutation p-value (adaptive, with the tail extrapolated past the
+/// draws)
+#[derive(Debug, Clone, Copy)]
+pub struct GappedTest {
+    pub z: f64,
+    pub p: crate::stats::PermutationP,
+}
+
+/// Test a region's gapped alignment at `period` against `first` shuffles,
+/// tenfold more while extreme, up to `max`
+pub fn gapped_test(
+    residues: &[u8],
+    period: usize,
+    matrix: &Matrix,
+    s: &AlignSettings,
+    rng: &mut Rng,
+    first: usize,
+    max: usize,
+) -> Option<GappedTest> {
+    let observed = align(residues, 1, period, matrix, s)?.score;
+    let mut shuffled = residues.to_vec();
+    let mut null: Vec<f64> = Vec::new();
+    let p = permutation_p(observed, first, max, || {
+        rng.shuffle(&mut shuffled);
+        let v = align(&shuffled, 1, period, matrix, s).map_or(f64::NEG_INFINITY, |a| a.score);
+        null.push(v);
+        v
+    });
+    // z from the first batch only, so candidates that drew more shuffles
+    // stay comparable with those that drew fewer
+    let finite: Vec<f64> = null
+        .into_iter()
+        .take(first.max(2))
+        .filter(|v| v.is_finite())
+        .collect();
+    if finite.len() < 2 {
+        return None;
+    }
+    let mean = finite.iter().sum::<f64>() / finite.len() as f64;
+    let sd =
+        (finite.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / (finite.len() - 1) as f64).sqrt();
+    Some(GappedTest {
+        z: (observed - mean) / sd.max(1e-9),
+        p,
+    })
+}
+
 pub fn gapped_z(
     residues: &[u8],
     period: usize,

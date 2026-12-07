@@ -9,7 +9,7 @@
 //! physico-chemistry give similar tracks.
 
 use crate::disorder::kyte_doolittle;
-use crate::stats::Rng;
+use crate::stats::{permutation_p, PermutationP, Rng};
 
 /// Names of the tracks, in order
 pub const TRACKS: [&str; 6] = [
@@ -166,8 +166,10 @@ pub fn dispersion(tracks: &[Vec<f64>], sites: &[(usize, usize)], bins: usize) ->
 
 /// Is the context around `sites` (`bins` bins of BIN residues each side)
 /// more alike than around as many anchors placed at random in `lo..=hi`
-/// (with the sites' lengths)? Returns the observed dispersion, the null
-/// mean and the p-value.
+/// (with the sites' lengths)? `first` draws, tenfold more while extreme,
+/// up to `max`, then the tail extrapolated. Returns the observed
+/// dispersion, the null mean and the p-value.
+#[allow(clippy::too_many_arguments)]
 pub fn shared(
     tracks: &[Vec<f64>],
     sites: &[(usize, usize)],
@@ -175,8 +177,9 @@ pub fn shared(
     hi: usize,
     bins: usize,
     rng: &mut Rng,
-    trials: usize,
-) -> (f64, f64, f64) {
+    first: usize,
+    max: usize,
+) -> (f64, f64, PermutationP) {
     // The sites' own residues are set to the protein mean (0), so motif
     // residues inside random anchors' flanks don't make the null look
     // more varied than the sites, whose flanks never hold a site
@@ -190,9 +193,9 @@ pub fn shared(
     }
     let tracks = &masked;
     let observed = dispersion(tracks, sites, bins);
-    let mut hits = 0;
-    let mut null_sum = 0.0;
-    for _ in 0..trials {
+    let (mut null_sum, mut draws) = (0.0, 0usize);
+    // Lower dispersion is more extreme: test its negation
+    let p = permutation_p(-observed, first, max, || {
         let random: Vec<(usize, usize)> = sites
             .iter()
             .map(|s| {
@@ -202,15 +205,10 @@ pub fn shared(
             .collect();
         let d = dispersion(tracks, &random, bins);
         null_sum += d;
-        if d <= observed {
-            hits += 1;
-        }
-    }
-    (
-        observed,
-        null_sum / trials as f64,
-        (hits + 1) as f64 / (trials + 1) as f64,
-    )
+        draws += 1;
+        -d
+    });
+    (observed, null_sum / draws.max(1) as f64, p)
 }
 
 #[cfg(test)]
@@ -257,12 +255,16 @@ mod tests {
         // Hydrophobic before, acidic after, residues varied
         let (seq, sites) = build(&mut rng, Some(b"ILVF"), Some(b"DE"));
         let t = tracks(&seq, &vec![0.9; seq.len()]);
-        let (_, _, p) = shared(&t, &sites, sites[0].0, sites[7].1, 2, &mut rng, 200);
+        let p = shared(&t, &sites, sites[0].0, sites[7].1, 2, &mut rng, 200, 20_000)
+            .2
+            .p;
         assert!(p <= 0.01, "p {p}");
         // Flanks from the background: not shared
         let (seq, sites) = build(&mut rng, None, None);
         let t = tracks(&seq, &vec![0.9; seq.len()]);
-        let (_, _, p) = shared(&t, &sites, sites[0].0, sites[7].1, 2, &mut rng, 200);
+        let p = shared(&t, &sites, sites[0].0, sites[7].1, 2, &mut rng, 200, 20_000)
+            .2
+            .p;
         assert!(p > 0.05, "p {p}");
     }
 
@@ -273,7 +275,10 @@ mod tests {
             .filter(|_| {
                 let (seq, sites) = build(&mut rng, None, None);
                 let t = tracks(&seq, &vec![0.9; seq.len()]);
-                shared(&t, &sites, sites[0].0, sites[7].1, 2, &mut rng, 100).2 <= 0.05
+                shared(&t, &sites, sites[0].0, sites[7].1, 2, &mut rng, 100, 100)
+                    .2
+                    .p
+                    <= 0.05
             })
             .count();
         assert!(calls <= 12, "{calls} of 100 at p <= 0.05");

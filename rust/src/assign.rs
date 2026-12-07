@@ -127,8 +127,33 @@ impl<'a> Assigner<'a> {
         sequence: &str,
         regions: &Regions,
     ) -> Vec<Assignment> {
+        self.assign_where(caches, sequence, regions, |_| true)
+    }
+
+    /// Assignments for one sequence from the named classes only (e.g. to
+    /// re-test a few classes on many shuffles of a sequence)
+    pub fn assign_only(
+        &self,
+        caches: &mut Caches,
+        sequence: &str,
+        regions: &Regions,
+        classes: &std::collections::HashSet<&str>,
+    ) -> Vec<Assignment> {
+        self.assign_where(caches, sequence, regions, |name| classes.contains(name))
+    }
+
+    fn assign_where(
+        &self,
+        caches: &mut Caches,
+        sequence: &str,
+        regions: &Regions,
+        wanted: impl Fn(&str) -> bool,
+    ) -> Vec<Assignment> {
         let mut out = Vec::new();
         for (class, cache) in self.classes.iter().zip(caches.0.iter_mut()) {
+            if !wanted(class.name) {
+                continue;
+            }
             for (start, end) in overlapping_matches(&class.regex, cache, sequence) {
                 let text = String::from_utf8_lossy(&sequence.as_bytes()[start..end]);
                 let text = text.as_ref();

@@ -385,6 +385,81 @@ pub fn geometric_tail(null: &[f64], x: f64, min_count: usize) -> f64 {
     (s_last.ln() + slope * (k - last)).exp()
 }
 
+/// Upper tail P(X >= x) for a continuous statistic past the reach of its
+/// null draws: the chord of ln S from the median to the `min_count`-th
+/// largest draw, extended. For a log-concave null (sums, optima and
+/// Gumbel-like maxima of scores) the chord is no steeper than the true
+/// tail beyond it, so this is an upper bound: conservative. Within reach,
+/// the counted (hits + 1) / (n + 1).
+pub fn chord_tail(null: &[f64], x: f64, min_count: usize) -> f64 {
+    let n = null.len();
+    if n == 0 {
+        return 1.0;
+    }
+    let hits = null.iter().filter(|&&v| v >= x).count();
+    let counted = (hits + 1) as f64 / (n + 1) as f64;
+    if hits >= min_count || n < 2 * min_count {
+        return counted;
+    }
+    let mut sorted = null.to_vec();
+    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let median = sorted[n / 2];
+    let last = sorted[n - min_count];
+    if last <= median {
+        return counted;
+    }
+    let s_median = null.iter().filter(|&&v| v >= median).count() as f64 / n as f64;
+    let s_last = null.iter().filter(|&&v| v >= last).count() as f64 / n as f64;
+    let slope = (s_last.ln() - s_median.ln()) / (last - median);
+    (s_last.ln() + slope * (x - last)).exp().min(1.0)
+}
+
+/// A permutation p-value: its value, the draws it took, and whether it was
+/// extrapolated past them
+#[derive(Debug, Clone, Copy)]
+pub struct PermutationP {
+    pub p: f64,
+    pub draws: usize,
+    pub extrapolated: bool,
+}
+
+/// Draws needed at or beyond the observed value before a p-value is
+/// counted rather than extrapolated
+pub const ENOUGH: usize = 10;
+
+/// P(null >= observed) by adaptive permutation: `first` draws, then tenfold
+/// more while fewer than ENOUGH reach the observed value, up to `max`;
+/// beyond that extrapolated by `chord_tail`. For a statistic where lower is
+/// more extreme, pass and return its negation from `draw`.
+pub fn permutation_p(
+    observed: f64,
+    first: usize,
+    max: usize,
+    mut draw: impl FnMut() -> f64,
+) -> PermutationP {
+    let mut null: Vec<f64> = Vec::new();
+    let mut target = first.max(1);
+    loop {
+        while null.len() < target {
+            null.push(draw());
+        }
+        let hits = null.iter().filter(|&&v| v >= observed).count();
+        if hits >= ENOUGH || null.len() >= max {
+            let extrapolated = hits < ENOUGH;
+            return PermutationP {
+                p: if extrapolated {
+                    chord_tail(&null, observed, ENOUGH)
+                } else {
+                    (hits + 1) as f64 / (null.len() + 1) as f64
+                },
+                draws: null.len(),
+                extrapolated,
+            };
+        }
+        target = (target * 10).min(max);
+    }
+}
+
 /// Upper tail P(X >= x) for a count, from a negative binomial with the
 /// null's mean and variance (Poisson when the variance does not exceed
 /// the mean)
@@ -417,6 +492,60 @@ pub fn count_tail(null: &[f64], x: f64) -> f64 {
         }
     }
     (1.0 - cdf).max(0.0)
+}
+
+/// One test's significance: its p-value, and over a run, its E-value and
+/// Benjamini-Hochberg q-value within its family of tests
+#[derive(Debug, Clone, Copy)]
+pub struct Sig {
+    pub p: f64,
+    pub e: f64,
+    pub q: f64,
+}
+
+impl Sig {
+    pub fn new(p: f64) -> Sig {
+        Sig {
+            p,
+            e: f64::NAN,
+            q: f64::NAN,
+        }
+    }
+
+    /// Called at false discovery rate `fdr` (false until q is assigned)
+    pub fn called(&self, fdr: f64) -> bool {
+        self.q <= fdr
+    }
+}
+
+impl Default for Sig {
+    fn default() -> Sig {
+        Sig::new(1.0)
+    }
+}
+
+/// Assign E- and q-values to one family of tests made over `sequences`
+/// sequences. Without a search space, E = p x the family's tests in the
+/// run. With one (`search_space` sequences, as HMMER's -Z), the family's
+/// tests are scaled to it, tests x Z / sequences, so a small run's values
+/// are on the scale of the full search; Benjamini-Hochberg counts the
+/// untested remainder as p = 1. Returns the effective number of tests.
+pub fn assign_family(sigs: &mut [&mut Sig], sequences: usize, search_space: Option<usize>) -> f64 {
+    let tests = sigs.len();
+    if tests == 0 {
+        return 0.0;
+    }
+    let scaled = match search_space {
+        Some(z) if sequences > 0 => tests as f64 * z as f64 / sequences as f64,
+        _ => tests as f64,
+    };
+    let p: Vec<f64> = sigs.iter().map(|s| s.p).collect();
+    let q = benjamini_hochberg_over(&p, scaled.ceil().max(tests as f64) as usize);
+    for (s, q) in sigs.iter_mut().zip(q) {
+        s.e = s.p * scaled;
+        s.q = q;
+    }
+    scaled
 }
 
 pub struct Rng(u64);
@@ -644,5 +773,39 @@ mod tests {
         // (Binomial(300, 0.01) >= 12 is about 6.4e-5), and not wildly so
         let p = geometric_tail(&null, 12.0, 10);
         assert!(p > 6.4e-5 && p < 6.4e-3, "{p}");
+    }
+
+    #[test]
+    fn chord_tail_bounds_log_concave_tails() {
+        let mut rng = Rng::new(23);
+        let uniform = |rng: &mut Rng| (rng.next_u64() >> 11) as f64 / (1u64 << 53) as f64;
+        // Gumbel(0, 1): P(X >= x) = 1 - exp(-exp(-x))
+        let null: Vec<f64> = (0..10_000)
+            .map(|_| -(-uniform(&mut rng).ln()).ln())
+            .collect();
+        for x in [9.0f64, 12.0, 15.0] {
+            let truth = 1.0 - (-(-x).exp()).exp();
+            let p = chord_tail(&null, x, 10);
+            assert!(p >= truth && p < truth * 1e4, "x {x}: {p} vs {truth}");
+        }
+        // Normal: a much lighter tail, so the bound is loose but holds
+        let normal: Vec<f64> = (0..10_000)
+            .map(|_| {
+                (-2.0 * uniform(&mut rng).max(1e-300).ln()).sqrt()
+                    * (2.0 * std::f64::consts::PI * uniform(&mut rng)).cos()
+            })
+            .collect();
+        let p = chord_tail(&normal, 6.0, 10);
+        assert!((1e-9..1e-3).contains(&p), "{p}");
+        // Adaptive: an observed value inside the null is counted
+        let mut i = 0;
+        let r = permutation_p(0.5, 100, 10_000, || {
+            i += 1;
+            uniform(&mut rng)
+        });
+        assert!(
+            !r.extrapolated && (r.p - 0.5).abs() < 0.1 && r.draws == 100,
+            "{r:?}"
+        );
     }
 }
