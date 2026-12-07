@@ -283,16 +283,140 @@ pub fn windowed_complexity(residues: &[u8], window: usize) -> f64 {
 /// Benjamini-Hochberg q-values: for each p-value, the smallest false
 /// discovery rate at which it would be called. Order is kept.
 pub fn benjamini_hochberg(p: &[f64]) -> Vec<f64> {
-    let m = p.len();
-    let mut order: Vec<usize> = (0..m).collect();
+    benjamini_hochberg_over(p, p.len())
+}
+
+/// Benjamini-Hochberg q-values as if `tests` tests had been made (at least
+/// p.len()), the rest with p = 1: for a fixed search space, so q-values
+/// from a small run are on the same footing as from a large one
+pub fn benjamini_hochberg_over(p: &[f64], tests: usize) -> Vec<f64> {
+    // Ranks run over the observed p-values; the untested remainder of the
+    // search space only enlarges m
+    let m = tests.max(p.len());
+    let mut order: Vec<usize> = (0..p.len()).collect();
     order.sort_by(|&a, &b| p[a].partial_cmp(&p[b]).unwrap());
-    let mut q = vec![1.0; m];
+    let mut q = vec![1.0; p.len()];
     let mut running = 1.0f64;
     for (rank, &i) in order.iter().enumerate().rev() {
         running = running.min(p[i] * m as f64 / (rank + 1) as f64);
         q[i] = running.min(1.0);
     }
     q
+}
+
+/// Upper tail P(X >= x) of a generalised Pareto fitted to the exceedances
+/// of the top `tail` draws of a null (Knijnenburg et al. 2009, for
+/// p-values beyond what permutations can count). Parameters by
+/// probability-weighted moments (Hosking & Wallis 1987); `None` when there
+/// are too few distinct exceedances to fit.
+pub fn gpd_tail(null: &[f64], x: f64, tail: usize) -> Option<f64> {
+    let n = null.len();
+    if n < 2 * tail || tail < 10 {
+        return None;
+    }
+    let mut sorted = null.to_vec();
+    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    // Threshold between the (tail+1)-th and tail-th largest draws
+    let t = (sorted[n - tail - 1] + sorted[n - tail]) / 2.0;
+    let y: Vec<f64> = sorted[n - tail..].iter().map(|v| v - t).collect();
+    if x <= t {
+        let above = sorted.iter().filter(|&&v| v >= x).count();
+        return Some(above as f64 / n as f64);
+    }
+    let m = y.len() as f64;
+    let a0 = y.iter().sum::<f64>() / m;
+    let a1 = y
+        .iter()
+        .enumerate()
+        .map(|(i, v)| (1.0 - (i as f64 + 1.0 - 0.35) / m) * v)
+        .sum::<f64>()
+        / m;
+    if a0 - 2.0 * a1 <= 0.0 || a0 <= 0.0 {
+        return None;
+    }
+    let k = a0 / (a0 - 2.0 * a1) - 2.0;
+    let sigma = 2.0 * a0 * a1 / (a0 - 2.0 * a1);
+    let z = x - t;
+    let survival = if k.abs() < 1e-9 {
+        (-z / sigma).exp()
+    } else {
+        let base = 1.0 - k * z / sigma;
+        if base <= 0.0 {
+            0.0
+        } else {
+            base.powf(1.0 / k)
+        }
+    };
+    Some(tail as f64 / n as f64 * survival)
+}
+
+/// Upper tail P(X >= x) for an integer statistic past the reach of its
+/// null draws, by geometric extrapolation. The survival function of a sum
+/// of independent indicators is log-concave, so the chord of log S from
+/// the median to the last well-sampled value (at least `min_count` draws
+/// at or above it) has a slope no steeper than the true tail beyond it:
+/// extending it gives an upper bound, a conservative p-value. Within the
+/// well-sampled range the empirical tail is returned.
+pub fn geometric_tail(null: &[f64], x: f64, min_count: usize) -> f64 {
+    let n = null.len();
+    if n == 0 {
+        return 1.0;
+    }
+    let survival = |k: f64| null.iter().filter(|&&v| v >= k).count();
+    let k = x.ceil();
+    if survival(k) >= min_count {
+        return survival(k) as f64 / n as f64;
+    }
+    // Last well-sampled value
+    let mut last = k;
+    while last > 0.0 && survival(last) < min_count {
+        last -= 1.0;
+    }
+    let mut sorted = null.to_vec();
+    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let median = sorted[n / 2].ceil();
+    if last <= median {
+        // No tail to speak of: fall back to the counting bound
+        return (survival(k) + 1) as f64 / (n + 1) as f64;
+    }
+    let s_last = survival(last) as f64 / n as f64;
+    let s_median = survival(median) as f64 / n as f64;
+    let slope = (s_last.ln() - s_median.ln()) / (last - median);
+    (s_last.ln() + slope * (k - last)).exp()
+}
+
+/// Upper tail P(X >= x) for a count, from a negative binomial with the
+/// null's mean and variance (Poisson when the variance does not exceed
+/// the mean)
+pub fn count_tail(null: &[f64], x: f64) -> f64 {
+    let n = null.len().max(1) as f64;
+    let mean = null.iter().sum::<f64>() / n;
+    let var = null.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / (n - 1.0).max(1.0);
+    let k = x.ceil().max(0.0) as usize;
+    if k == 0 {
+        return 1.0;
+    }
+    // P(X <= k-1) by summing the probability mass
+    let mut cdf = 0.0;
+    if var <= mean * 1.0001 || mean <= 0.0 {
+        // Poisson
+        let mut pmf = (-mean).exp();
+        for j in 0..k {
+            cdf += pmf;
+            pmf *= mean / (j + 1) as f64;
+        }
+    } else {
+        // Negative binomial with size r and success probability p:
+        // mean = r(1-p)/p, var = mean/p
+        let p = mean / var;
+        let r = mean * p / (1.0 - p);
+        let mut pmf = p.powf(r);
+        for j in 0..k {
+            cdf += pmf;
+            pmf *= (j as f64 + r) / (j + 1) as f64 * (1.0 - p);
+        }
+    }
+    (1.0 - cdf).max(0.0)
 }
 
 pub struct Rng(u64);
@@ -487,5 +611,38 @@ mod tests {
             assert!((a - b).abs() < 1e-12, "{q:?}");
         }
         assert!(benjamini_hochberg(&[]).is_empty());
+        // Over a search space of 8: q doubles
+        let q = benjamini_hochberg_over(&[0.5, 0.01, 0.03, 0.02], 8);
+        assert!((q[1] - 0.08).abs() < 1e-12, "{q:?}");
+    }
+
+    #[test]
+    fn tail_estimates_match_known_distributions() {
+        let mut rng = Rng::new(17);
+        // Exponential(1): P(X >= 8) = exp(-8)
+        // Exponential(1), fitted on the top 1,000 of 100,000 draws and read
+        // off well past them: P(X >= 14) = exp(-14), about 8e-7
+        let null: Vec<f64> = (0..100_000)
+            .map(|_| -(1.0 - (rng.next_u64() >> 11) as f64 / (1u64 << 53) as f64).ln())
+            .collect();
+        let p = gpd_tail(&null, 14.0, 1000).unwrap();
+        assert!(
+            (p.ln() - (-14.0f64)).abs() < 1.5,
+            "{p} vs {}",
+            (-14.0f64).exp()
+        );
+        // Poisson(3) counts: P(X >= 12) is about 7.1e-5
+        let null: Vec<f64> = (0..20_000)
+            .map(|_| {
+                // count of uniform events: sum of 300 Bernoulli(0.01)
+                (0..300).filter(|_| rng.below(100) == 0).count() as f64
+            })
+            .collect();
+        let p = count_tail(&null, 12.0);
+        assert!(p > 2e-5 && p < 2e-4, "{p}");
+        // The geometric bound on the same counts: above the true tail
+        // (Binomial(300, 0.01) >= 12 is about 6.4e-5), and not wildly so
+        let p = geometric_tail(&null, 12.0, 10);
+        assert!(p > 6.4e-5 && p < 6.4e-3, "{p}");
     }
 }

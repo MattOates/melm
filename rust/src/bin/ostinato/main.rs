@@ -22,6 +22,7 @@ mod report;
 const USAGE: &str = "usage:
   ostinato PROTEINS.fasta [--library LIB.json] [--disorder SCORES.tsv] [--threshold Z]
                           [--tsv DIR] [--json DIR] [--include-ordered] [--all-repeats]
+                          [-Z N | --search-space N] [--max-scrambles N]
   ostinato bench stats LIBRARY.json INSTANCE_PROTEINS.fasta [--window N] [--shuffles N] [--out FILE]
   ostinato bench clusters PROTEINS.fasta [--library LIB.json] [--shuffles N] [--min-sites N]";
 

@@ -85,11 +85,18 @@ pub struct ChargePattern {
     /// among the charged positions (Lyons et al.'s "charge scramble")
     pub sign_blocks_p: f64,
     pub sign_alternation_p: f64,
-    /// Benjamini-Hochberg q-values across all regions of a run, filled in
-    /// by the caller: charges clustered into blocks, and acidic and basic
-    /// blocks arranged non-randomly (the smaller sign-shuffle p, doubled)
+    /// Scrambles drawn for the full and the sign-shuffle nulls, and whether
+    /// any p-value was extrapolated past them
+    pub scrambles: (usize, usize),
+    pub extrapolated: bool,
+    /// Filled in by the caller over a whole run: Benjamini-Hochberg q-values
+    /// and E-values (p times the search space) for charges clustered into
+    /// blocks, and for acidic and basic blocks arranged non-randomly (the
+    /// smaller sign-shuffle p, doubled)
     pub blocks_q: f64,
     pub arrangement_q: f64,
+    pub blocks_e: f64,
+    pub arrangement_e: f64,
 }
 
 impl ChargePattern {
@@ -118,31 +125,109 @@ impl ChargePattern {
     }
 }
 
+/// Which null a scramble draws from
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Null {
+    /// All residues of the region shuffled (composition kept)
+    Full,
+    /// Signs shuffled among the charged positions (Lyons et al.'s "charge
+    /// scramble"): where the charges sit is kept
+    Signs,
+}
+
+/// The charge alphabet of seq[start..=end] (1-based)
+pub fn charges(seq: &[u8], start: usize, end: usize) -> Vec<i8> {
+    seq[start - 1..end].iter().map(|&r| charge(r)).collect()
+}
+
+/// Block count and sign changes of `q` as it is
+pub fn observed(q: &[i8], window: usize, threshold: f64) -> (usize, usize) {
+    statistics(q, window, threshold)
+}
+
+/// `n` draws from a null: (blocks, sign changes) per draw
+pub fn null_draws(
+    q: &[i8],
+    window: usize,
+    threshold: f64,
+    null: Null,
+    rng: &mut Rng,
+    n: usize,
+) -> Vec<(usize, usize)> {
+    let mut x = q.to_vec();
+    let charged: Vec<usize> = (0..q.len()).filter(|&i| q[i] != 0).collect();
+    let mut signs: Vec<i8> = charged.iter().map(|&i| q[i]).collect();
+    (0..n)
+        .map(|_| {
+            match null {
+                Null::Full => rng.shuffle(&mut x),
+                Null::Signs => {
+                    rng.shuffle(&mut signs);
+                    for (&i, &c) in charged.iter().zip(&signs) {
+                        x[i] = c;
+                    }
+                }
+            }
+            statistics(&x, window, threshold)
+        })
+        .collect()
+}
+
 /// Scrambles are drawn in batches of `first` (the first batch) growing
 /// tenfold up to `max`, stopping once ENOUGH of them match or beat the
-/// region: a p-value is resolved only as finely as it needs to be
+/// region. If fewer than ENOUGH ever do, the p-value is extrapolated past
+/// the draws by `stats::geometric_tail`, a conservative bound (calibrated
+/// against 2 million scrambles per region: never below the true tail by
+/// more than 1.5x, typically 4-5x above it).
 const ENOUGH: usize = 10;
 
-/// Count, over adaptive batches of draws, how often `draw` gives a value
-/// at least as extreme; returns (hits, draws)
-fn adaptive(first: usize, max: usize, mut draw: impl FnMut() -> bool) -> (usize, usize) {
-    let (mut hits, mut draws, mut target) = (0, 0, first.max(1));
+/// A p-value from a null: counted when ENOUGH draws reach the observed
+/// value, else extrapolated; and whether it was extrapolated
+fn tail_p(null: &[f64], observed: f64) -> (f64, bool) {
+    let hits = null.iter().filter(|&&v| v >= observed).count();
+    if hits >= ENOUGH {
+        ((hits + 1) as f64 / (null.len() + 1) as f64, false)
+    } else {
+        (crate::stats::geometric_tail(null, observed, ENOUGH), true)
+    }
+}
+
+/// Draw from a null adaptively, keeping every draw: batches of `first`,
+/// tenfold more while any statistic in `observed` has fewer than ENOUGH
+/// draws at or above it, up to `max`
+#[allow(clippy::too_many_arguments)]
+fn adaptive_draws(
+    q: &[i8],
+    window: usize,
+    threshold: f64,
+    null: Null,
+    observed: &[(usize, f64)],
+    rng: &mut Rng,
+    first: usize,
+    max: usize,
+) -> Vec<(usize, usize)> {
+    let mut draws: Vec<(usize, usize)> = Vec::new();
+    let mut target = first.max(1);
     loop {
-        while draws < target {
-            if draw() {
-                hits += 1;
-            }
-            draws += 1;
-        }
-        if hits >= ENOUGH || draws >= max {
-            return (hits, draws);
+        let more = target - draws.len();
+        draws.extend(null_draws(q, window, threshold, null, rng, more));
+        let resolved = observed.iter().all(|&(which, value)| {
+            draws
+                .iter()
+                .filter(|d| (if which == 0 { d.0 } else { d.1 }) as f64 >= value)
+                .count()
+                >= ENOUGH
+        });
+        if resolved || draws.len() >= max {
+            return draws;
         }
         target = (target * 10).min(max);
     }
 }
 
 /// Charge patterning of seq[start..=end] (1-based): `first` scrambles of
-/// each kind, more (up to `max`) while the region still looks extreme
+/// each kind, more (up to `max`) while the region still looks extreme,
+/// with the tail extrapolated beyond that
 #[allow(clippy::too_many_arguments)]
 pub fn pattern(
     seq: &[u8],
@@ -154,44 +239,44 @@ pub fn pattern(
     first: usize,
     max: usize,
 ) -> ChargePattern {
-    let q: Vec<i8> = seq[start - 1..end].iter().map(|&r| charge(r)).collect();
+    let q = charges(seq, start, end);
     let n = q.len().max(1) as f64;
     let fcr = q.iter().filter(|&&c| c != 0).count() as f64 / n;
     let ncpr = q.iter().map(|&c| c as f64).sum::<f64>() / n;
     let (n_blocks, alternations) = statistics(&q, window, threshold);
-    let p = |(hits, draws): (usize, usize)| (hits + 1) as f64 / (draws + 1) as f64;
-    // Full scramble
-    let mut shuffled = q.clone();
-    let mut null_sum = 0usize;
-    let full = adaptive(first, max, || {
-        rng.shuffle(&mut shuffled);
-        let (b, _) = statistics(&shuffled, window, threshold);
-        null_sum += b;
-        b >= n_blocks
-    });
+    let column = |draws: &[(usize, usize)], which: usize| -> Vec<f64> {
+        draws
+            .iter()
+            .map(|d| (if which == 0 { d.0 } else { d.1 }) as f64)
+            .collect()
+    };
+    // Full scramble: block count
+    let full = adaptive_draws(
+        &q,
+        window,
+        threshold,
+        Null::Full,
+        &[(0, n_blocks as f64)],
+        rng,
+        first,
+        max,
+    );
+    let full_blocks = column(&full, 0);
+    let (blocks_p, blocks_extrapolated) = tail_p(&full_blocks, n_blocks as f64);
     // Signs shuffled among the charged positions: blocks and sign changes
-    // from the same draws, until both are resolved
-    let charged: Vec<usize> = (0..q.len()).filter(|&i| q[i] != 0).collect();
-    let mut signs: Vec<i8> = charged.iter().map(|&i| q[i]).collect();
-    let mut resigned = q.clone();
-    let (mut block_hits, mut alternation_hits, mut draws, mut target) =
-        (0usize, 0usize, 0usize, first.max(1));
-    loop {
-        while draws < target {
-            rng.shuffle(&mut signs);
-            for (&i, &c) in charged.iter().zip(&signs) {
-                resigned[i] = c;
-            }
-            let (b, a) = statistics(&resigned, window, threshold);
-            block_hits += usize::from(b >= n_blocks);
-            alternation_hits += usize::from(a >= alternations);
-            draws += 1;
-        }
-        if block_hits.min(alternation_hits) >= ENOUGH || draws >= max {
-            break;
-        }
-        target = (target * 10).min(max);
-    }
+    let signed = adaptive_draws(
+        &q,
+        window,
+        threshold,
+        Null::Signs,
+        &[(0, n_blocks as f64), (1, alternations as f64)],
+        rng,
+        first,
+        max,
+    );
+    let (sign_blocks_p, sign_blocks_extrapolated) = tail_p(&column(&signed, 0), n_blocks as f64);
+    let (sign_alternation_p, sign_alternation_extrapolated) =
+        tail_p(&column(&signed, 1), alternations as f64);
     ChargePattern {
         start,
         end,
@@ -199,12 +284,18 @@ pub fn pattern(
         ncpr,
         blocks: blocks(&q, window, threshold, start),
         alternations,
-        blocks_p: p(full),
-        blocks_null: null_sum as f64 / full.1.max(1) as f64,
-        sign_blocks_p: p((block_hits, draws)),
-        sign_alternation_p: p((alternation_hits, draws)),
+        blocks_p,
+        blocks_null: full_blocks.iter().sum::<f64>() / full_blocks.len().max(1) as f64,
+        sign_blocks_p,
+        sign_alternation_p,
+        scrambles: (full.len(), signed.len()),
+        extrapolated: blocks_extrapolated
+            || sign_blocks_extrapolated
+            || sign_alternation_extrapolated,
         blocks_q: f64::NAN,
         arrangement_q: f64::NAN,
+        blocks_e: f64::NAN,
+        arrangement_e: f64::NAN,
     }
 }
 

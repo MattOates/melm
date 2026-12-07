@@ -82,6 +82,11 @@ struct Options {
     include_ordered: bool,
     /// Report repeats that carry no ELM motif too
     all_repeats: bool,
+    /// Search space for E-values and the false discovery rate (number of
+    /// tests); by default the number made in the run (-Z, as in HMMER)
+    search_space: Option<usize>,
+    /// Most scrambles per charge test before the tail is extrapolated
+    max_scrambles: usize,
     input: String,
 }
 
@@ -95,6 +100,8 @@ fn parse_args(args: Vec<String>) -> Options {
         json: None,
         include_ordered: false,
         all_repeats: false,
+        search_space: None,
+        max_scrambles: CHARGE_MAX_SCRAMBLES,
         input: String::new(),
     };
     let mut i = 1;
@@ -127,12 +134,20 @@ fn parse_args(args: Vec<String>) -> Options {
             }
             "--include-ordered" => o.include_ordered = true,
             "--all-repeats" => o.all_repeats = true,
+            "--max-scrambles" => {
+                o.max_scrambles = value(i).parse().expect("--max-scrambles N");
+                i += 1;
+            }
+            "-Z" | "--search-space" => {
+                o.search_space = Some(value(i).parse().expect("-Z N (number of tests)"));
+                i += 1;
+            }
             other => o.input = other.to_string(),
         }
         i += 1;
     }
     if o.input.is_empty() {
-        eprintln!("usage: ostinato PROTEINS.fasta [--library FILE] [--disorder SCORES.tsv] [--shuffles N] [--threshold Z] [--tsv DIR] [--json DIR] [--include-ordered]");
+        eprintln!("usage: ostinato PROTEINS.fasta [--library FILE] [--disorder SCORES.tsv] [--shuffles N] [--threshold Z] [--tsv DIR] [--json DIR] [--include-ordered] [--all-repeats] [-Z N] [--max-scrambles N]");
         std::process::exit(2);
     }
     o
@@ -301,7 +316,11 @@ const CHARGE_MIN_FCR: f64 = 0.1;
 /// Charge calls are made at this Benjamini-Hochberg false discovery rate
 /// over every disordered region tested in the run
 const CHARGE_Q: f64 = 0.05;
-/// Scrambles per test: 200 at first, up to this many while extreme
+/// E-value at which a single region counts as unlikely by chance
+const CHARGE_E: f64 = 0.05;
+/// Scrambles per test: 200 at first, tenfold more while extreme, up to
+/// this many by default (--max-scrambles); beyond that the tail is
+/// extrapolated (a conservative bound, so deeper counting keeps power)
 const CHARGE_MAX_SCRAMBLES: usize = 1_000_000;
 const MIN_ARRAY_SITES: usize = 4;
 /// Sites of an array are close: median gap at most this
@@ -635,6 +654,15 @@ fn arrangement(pattern: &str) -> &'static str {
     }
 }
 
+/// An E-value for display: two decimals down to 0.01, scientific below
+fn evalue(e: f64) -> String {
+    if e >= 0.01 {
+        format!("{e:.2}")
+    } else {
+        format!("{e:.1e}")
+    }
+}
+
 /// A pattern of unit subtypes, shortened for display
 fn short(pattern: &str) -> String {
     if pattern.len() > 24 {
@@ -760,31 +788,40 @@ pub fn run(args: Vec<String>) {
     });
     let mut reports = reports.into_inner().unwrap();
     reports.sort_by_key(|r| r.0);
-    // False discovery rate for the charge calls, over the whole run: one
-    // family for clustering, one for the acidic/basic arrangement
+    // E-values and false discovery rate for the charge calls, over the
+    // search space (-Z, else the regions tested in this run): one family
+    // for clustering, one for the acidic/basic arrangement
     let (blocks_p, arrangement_p): (Vec<f64>, Vec<f64>) = reports
         .iter()
         .flat_map(|r| r.1.charge_patterns.iter())
         .map(|p| (p.blocks_p, p.arrangement_p()))
         .unzip();
+    let tested = blocks_p.len();
+    let space = o.search_space.unwrap_or(tested).max(tested);
     let (blocks_q, arrangement_q) = (
-        stats::benjamini_hochberg(&blocks_p),
-        stats::benjamini_hochberg(&arrangement_p),
+        stats::benjamini_hochberg_over(&blocks_p, space),
+        stats::benjamini_hochberg_over(&arrangement_p, space),
     );
     let mut k = 0;
     for (_, r) in reports.iter_mut() {
         for p in r.charge_patterns.iter_mut() {
             p.blocks_q = blocks_q[k];
             p.arrangement_q = arrangement_q[k];
+            p.blocks_e = p.blocks_p * space as f64;
+            p.arrangement_e = p.arrangement_p() * space as f64;
             k += 1;
         }
     }
-    if k > 0 {
+    if tested > 0 {
         let called = |q: &[f64]| q.iter().filter(|&&x| x <= CHARGE_Q).count();
+        let e_called = |p: &[f64]| p.iter().filter(|&&x| x * space as f64 <= CHARGE_E).count();
         eprintln!(
-            "Charge patterning: {k} disordered regions tested; at FDR {CHARGE_Q}: {} with charges clustered into blocks, {} with acidic/basic blocks arranged non-randomly",
+            "Charge patterning: {tested} disordered regions tested, search space {space}{}; clustered into blocks: {} at FDR {CHARGE_Q}, {} at E <= {CHARGE_E}; acidic/basic arranged: {} at FDR, {} at E",
+            if o.search_space.is_some() { " (-Z)" } else { "" },
             called(&blocks_q),
-            called(&arrangement_q)
+            e_called(&blocks_p),
+            called(&arrangement_q),
+            e_called(&arrangement_p)
         );
     }
     for (_, r) in &reports {
@@ -1471,7 +1508,7 @@ fn analyse(
             CHARGE_BLOCK,
             &mut array_rng,
             200,
-            CHARGE_MAX_SCRAMBLES,
+            o.max_scrambles.max(200),
         );
         if p.fcr >= CHARGE_MIN_FCR {
             report.charge_patterns.push(p);
@@ -2254,7 +2291,7 @@ fn render(r: &ProteinReport) -> String {
     if !patterned.is_empty() || !r.charge_repeats.is_empty() {
         let _ = writeln!(
             out,
-            "\n--- Charge patterning (charge alphabet: + K/R, - D/E; against scrambles of each disordered region; called at FDR {CHARGE_Q} over the run)"
+            "\n--- Charge patterning (charge alphabet: + K/R, - D/E; against scrambles of each disordered region; called at FDR {CHARGE_Q}; E-values over the search space)"
         );
         for p in &patterned {
             let mut what = Vec::new();
@@ -2266,8 +2303,9 @@ fn render(r: &ProteinReport) -> String {
             }
             let _ = writeln!(
                 out,
-                "disordered {:>5}-{:<5} {}: {} blocks ({:.1} in scrambles, p {:.1e}, q {:.3}), {} sign changes; signs shuffled among charged positions: blocks p {:.1e}, sign changes p {:.1e} (q {:.3}); FCR {:.2}, NCPR {:+.2}",
-                p.start, p.end, what.join("; "), p.blocks.len(), p.blocks_null, p.blocks_p, p.blocks_q, p.alternations, p.sign_blocks_p, p.sign_alternation_p, p.arrangement_q, p.fcr, p.ncpr
+                "disordered {:>5}-{:<5} {}: {} blocks ({:.1} in scrambles; p {:.1e}, E {}, q {:.3}), {} sign changes; signs shuffled among charged positions: blocks p {:.1e}, sign changes p {:.1e} (E {}, q {:.3}); FCR {:.2}, NCPR {:+.2}{}",
+                p.start, p.end, what.join("; "), p.blocks.len(), p.blocks_null, p.blocks_p, evalue(p.blocks_e), p.blocks_q, p.alternations, p.sign_blocks_p, p.sign_alternation_p, evalue(p.arrangement_e), p.arrangement_q, p.fcr, p.ncpr,
+                if p.extrapolated { format!("; p extrapolated past {} scrambles", p.scrambles.0.max(p.scrambles.1)) } else { String::new() }
             );
             let text = p.block_string();
             let shown: String = text.chars().take(160).collect();
@@ -2319,6 +2357,11 @@ fn write_tsv<'a>(
     let mut clusters = std::fs::File::create(format!("{dir}/clusters.tsv"))?;
     let mut coclusters = std::fs::File::create(format!("{dir}/coclusters.tsv"))?;
     let mut coiled = std::fs::File::create(format!("{dir}/coiled_coils.tsv"))?;
+    let mut charge = std::fs::File::create(format!("{dir}/charge_patterns.tsv"))?;
+    writeln!(
+        charge,
+        "protein\tname\tstart\tend\tfcr\tncpr\tblocks\tblocks_in_scrambles\tsign_changes\tblocks_p\tblocks_e\tblocks_q\tsign_blocks_p\tsign_changes_p\tarrangement_p\tarrangement_e\tarrangement_q\tscrambles_full\tscrambles_signs\textrapolated\tblock_layout"
+    )?;
     writeln!(
         coiled,
         "protein\tstart\tend\theptad_score\tdisorder\tcomplexity\tmod_sites\toverlapping_clusters"
@@ -2331,6 +2374,33 @@ fn write_tsv<'a>(
         "protein\tclass_a\tclass_b\tsites_a\tsites_overlapping\tshared_residue_fraction\tkind"
     )?;
     for r in reports {
+        for p in &r.charge_patterns {
+            writeln!(
+                charge,
+                "{}\t{}\t{}\t{}\t{:.3}\t{:.3}\t{}\t{:.2}\t{}\t{:.3e}\t{:.3e}\t{:.3e}\t{:.3e}\t{:.3e}\t{:.3e}\t{:.3e}\t{:.3e}\t{}\t{}\t{}\t{}",
+                r.accession,
+                r.name,
+                p.start,
+                p.end,
+                p.fcr,
+                p.ncpr,
+                p.blocks.len(),
+                p.blocks_null,
+                p.alternations,
+                p.blocks_p,
+                p.blocks_e,
+                p.blocks_q,
+                p.sign_blocks_p,
+                p.sign_alternation_p,
+                p.arrangement_p(),
+                p.arrangement_e,
+                p.arrangement_q,
+                p.scrambles.0,
+                p.scrambles.1,
+                p.extrapolated,
+                p.block_string()
+            )?;
+        }
         for c in &r.cassettes {
             let units = c.alignment.as_ref().map_or(0, |a| a.units.len());
             let periodic: Vec<&str> = c
@@ -2467,6 +2537,8 @@ fn architecture_json(r: &ProteinReport) -> serde_json::Value {
             "blocks_p": p.blocks_p, "blocks_null": p.blocks_null, "alternations": p.alternations,
             "sign_blocks_p": p.sign_blocks_p, "sign_alternation_p": p.sign_alternation_p,
             "blocks_q": p.blocks_q, "arrangement_q": p.arrangement_q,
+            "blocks_e": p.blocks_e, "arrangement_e": p.arrangement_e, "arrangement_p": p.arrangement_p(),
+            "scrambles": [p.scrambles.0, p.scrambles.1], "extrapolated": p.extrapolated,
         })).collect::<Vec<_>>(),
         "charge_repeats": r.charge_repeats.iter().map(|(c, seq_rep)| serde_json::json!({
             "start": c.start, "end": c.end, "period": c.period, "z": c.max_z, "sequence_repeats": seq_rep,

@@ -428,16 +428,56 @@ least 10% charged):
   from block shuffles. Regions not mostly covered by a sequence repeat or
   tract are "the charge pattern repeats, the sequence does not".
 
-- **Adaptive scrambles and FDR.** Each test starts with 200 scrambles and
-  draws tenfold more (up to 1,000,000) while fewer than 10 match or beat
-  the region, so small p-values are resolved only where needed. The run
-  time is unchanged on the ELM set. Calls are made at a Benjamini-Hochberg
-  false discovery rate of 0.05 over every disordered region tested in the
-  run, separately for:
-  - clustering (full scramble);
-  - arrangement (the smaller of the two sign-shuffle p-values, doubled).
+- **Adaptive scrambles, tail extrapolation, E-values and FDR.**
+  - **Scrambles.** Each test starts with 200 scrambles and draws tenfold
+    more, up to 1,000,000 (`--max-scrambles`), while fewer than 10 match
+    or beat the region.
+  - **Tail.** If fewer than 10 ever do, the p-value is extrapolated past
+    the draws (`stats::geometric_tail`, see below) and marked
+    "extrapolated".
+  - **E-value.** E = p × the search space: the number of regions this
+    extreme expected by chance. The search space is the regions tested in
+    the run, or a fixed `-Z N` / `--search-space N` (HMMER's `-Z`;
+    BLAST+'s `-dbsize`) so that runs of different sizes are on one scale.
+  - **q-value.** Benjamini-Hochberg over the same search space (with
+    `-Z`, as if the untested remainder had p = 1). Calls are made at q ≤
+    0.05, separately for clustering and for the arrangement (the smaller
+    of the two sign-shuffle p-values, doubled).
 
-Results are in a report section (with p and q), a `charge` track of +/-
+  The report shows p, E and q per region. `--tsv DIR` writes every
+  tested region to `charge_patterns.tsv`.
+
+**Choosing the tail estimator** (`cargo run --release --example
+charge_tail`). Ten regions (the FDR calls, CTR9, SPT6, IWS1, NELFE,
+MeCP2) were scrambled 2 million times per null to get the true tail. Each
+estimator then predicted that tail from the first 20,000 draws. On the 55
+points that lie past the 20,000-draw sample (where the truth still has at
+least 10 draws):
+
+| estimator | zero or undefined | below truth by >2x | log10(estimate/truth): median (range) |
+|---|---|---|---|
+| negative binomial (moment-matched) | 0 | 0 | +1.42 (+0.15 to +3.14) |
+| generalised Pareto (Knijnenburg et al. 2009; jittered counts) | 10 | 11 | +0.29 (-4.23 to +2.00) |
+| **geometric bound** | **0** | **0** | **+0.66 (-0.16 to +1.54)** |
+
+- **The negative binomial is too heavy.** Block counts vary less than
+  Poisson, so the fit falls back to a Poisson tail that is far too heavy.
+- **The generalised Pareto is unsafe.** Fitted to integer counts, it
+  sometimes infers a bounded tail and returns 0, e.g. SPT6's sign changes
+  at a true 1.2e-3.
+- **The geometric bound is the one used.** The survival function of a sum
+  of independent indicators is log-concave, so the chord of log S from
+  the median to the last well-sampled value is no steeper than the true
+  tail beyond it. Extending it gives an upper bound: conservative, never
+  zero, typically 4-5 times above the truth.
+
+Being conservative costs power, so counting goes deep (1,000,000 draws)
+and extrapolation covers only what is beyond that. At 100,000 draws
+nothing on the ELM set was called. At D2P2 scale, where E ≤ 0.05 needs p
+around 1e-8, extrapolation is the only route; `--max-scrambles` trades
+time against tightness there.
+
+Results are in a report section (with p, E and q), a `charge` track of +/-
 blocks on the schematic and the architecture JSON.
 
 **Lyons et al.'s proteins** (+ partitioned into MED1 condensates, -
@@ -476,23 +516,25 @@ FDR). With adaptive scrambles, CTR9 (clustering p 5e-4, sign changes
 5e-5) and SPT6 (1.2e-3, 5e-5) are the two regions of the 40 in this panel
 called at FDR 0.05.
 
-On the 2,728 ELM proteins, 6,535 disordered regions are tested. At FDR
-0.05:
+On the 2,728 ELM proteins, 6,535 disordered regions are tested (3 min 15
+s on 4 threads):
 
-- **Charges clustered into blocks**: 16 regions, e.g.:
-  - LRP1 3340-3790: 11 blocks against 3.5, all acidic;
-  - Sld2;
-  - CDCA2;
-  - NRG2;
-  - the Cav1.3 (CAC1D) II-III loop in human and rat;
-  - a juxtamembrane stretch of DCC conserved in human, rat and mouse.
-- **Acidic and basic blocks arranged non-randomly**: 4 regions, all also
-  clustered: Piccolo 3338-3444 (6 blocks, 4 sign changes), rat Cav1.3, a
-  calicivirus protein and a *Drosophila* protein.
+- **Charges clustered into blocks: 15 regions at FDR 0.05.** These
+  include:
+  - LRP1 3340-3790 (11 blocks against 3.5, all acidic; E 0.11);
+  - CDCA2, NRG2, Sld2, Piccolo, TOP2A;
+  - the Cav1.3 II-III loop in human and rat;
+  - a juxtamembrane stretch of DCC in human, rat and mouse.
+- **Individually significant regions: none.** No region reaches E ≤ 0.05.
+  The best E-values are 0.11-0.17: suggestive individually, but as a set
+  the list is about 95% real.
+- **Acidic and basic blocks arranged non-randomly: none at FDR 0.05.**
+  The best are a calicivirus protein, Piccolo and rat Cav1.3, all at q
+  0.06. The arrangement test pays for being two tests (doubled) and for
+  the conservative tail.
 
-The uncorrected p ≤ 0.01 counts (86 and 80) were mostly what chance
-gives over thousands of regions. Without the FDR correction they over-call
-several-fold.
+The first FDR version (counted p only, floor 1e-6) called 16 and 4. The
+uncorrected p ≤ 0.01 counts (86 and 80) were mostly chance.
 
 - **Periodic charge patterns**: 134 regions, 22 where the sequence does
   not repeat. These are called by the periodogram threshold (99.9th
