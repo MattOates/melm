@@ -580,6 +580,25 @@ On the test proteins:
   consensus against 15% background divergence.
 - **Eps15R:** DPF pairs are inherited and exact.
 
+On the 2,728 ELM proteins (same run-wide families as above, minus phase),
+384 repeats in 313 proteins are ELM cassettes, with 71 plain repeats.
+Motif kinds over all cassettes:
+
+| kind | motifs |
+|---|---|
+| periodic | 1,080 |
+| degenerate | 1,363 |
+| unit variant | 189 |
+| unit-specific | 1,571 |
+| throughout the unit | 28 |
+| scattered | 25 |
+
+There are 4,143 gains in all. The criterion is now permissive: most
+repeats carry some common motif (e.g. a CK2 or proline-directed site) in
+their consensus, so "ELM cassette" says little on its own. The motif
+descriptions carry the information. Narrowing the criterion, e.g. to
+motifs rare per copy, is open.
+
 ## Charge patterning: a repeat layer in the charge alphabet (prototype)
 
 Lyons et al. 2023 (*Cell* 186:327) showed that MED1's disordered region
