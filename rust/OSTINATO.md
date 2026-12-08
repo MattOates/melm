@@ -412,7 +412,7 @@ q-values over the whole run. Calls are made at q ≤ 0.05.
 | array flanking sequence | flank information against random anchors in the stretch | 200, up to 20,000 |
 | array structural context | context dispersion against random anchors | 200, up to 20,000 |
 | charge clustered / arranged | block count against full / sign-only scrambles | 200, up to 1,000,000 |
-| motif phase in cassettes | the smaller of the Rayleigh (harmonics 1-3, Bonferroni) and exact same-column p (analytic) | exact |
+| motif phase in cassettes (only with `--motif-stats`; decides nothing) | window binomial tail at the class's expected rate under the cassette's composition | exact |
 
 **Tails.** Beyond the draws, p-values are extrapolated by a chord bound on
 the log survival function, which is conservative for log-concave nulls:
@@ -497,12 +497,88 @@ This leaves:
 - **15 cassettes with interleaved subtypes**, and 2 proteins with
   interleaved groups.
 
-**The phase test is the limit for short cassettes.** With 3 units, the
-exact same-column test cannot go below about P·(3/P)³. That is 0.019 for
-Phactr1's RPEL triple, which cannot survive an FDR over 1,490 phase tests,
-so the RPEL repeat is now a plain repeat. Its cluster is still called
-(q 0.009). The phase test conditions on the sites being there, and ignores
-how rare the motif is.
+## Motifs in repeats: described against the consensus unit, not tested
+
+Statistical tests of motifs inside a repeat turned out to answer the wrong
+question, for three reasons:
+
+- **Copying makes phase automatic.** Repeats arise by copying a unit, not
+  by motifs converging, so a motif in the unit sits at the same place in
+  every copy by inheritance. A test of "in phase beyond chance" mostly
+  restates that the sequence repeats.
+- **Short motifs can't reach significance.** A short motif in a few short
+  copies carries a few bits per copy. It cannot reach the kind of
+  significance a folded domain does, so a run-wide FDR on phase removes
+  biologically clear cases: Phactr1's RPEL triple, exact in 3 of 4 copies,
+  has an exact-test p of at best 0.019.
+- **The informative motifs are the exceptions.** These are rare motifs
+  present in only some copies: gained after duplication, and so more
+  likely position-specific or functional. Equally, copies that lost a
+  motif the unit carries.
+
+So motifs in repeats are now **described** against the repeat's consensus
+unit (`cassettes::history`); no test is made.
+
+- **Inherited.** The class matches the consensus unit (read twice, so
+  motifs spanning the unit boundary count). Reported:
+  - the consensus column(s);
+  - the copies carrying a site within two columns of it;
+  - the complete copies (residues in at least 70% of the columns) that
+    lost it.
+- **Gained.** A site in a copy away from every consensus match. Each gain
+  reports:
+  - its copy (1-based), position and column, and the matched peptide;
+  - how many of its residues differ from the consensus (or are insertions
+    relative to it), against how far the copies differ from the consensus
+    overall (the copies' divergence: the background for judging whether
+    the gain needed unusual change);
+  - melm's own score: the probability of the matched peptide from amino
+    acid frequencies, and so its expected occurrences in a protein this
+    long. For long peptides that probability is dominated by length.
+- **Throughout the unit.** Sites start at half or more of the unit's
+  columns: the repeat's composition makes the motif common (a PxxP
+  pattern in a proline-rich run), rather than a place in the unit carrying
+  it. This separates a repeated cassette from a long proline run with a
+  motif stuck in it. Runs over half one residue are already low-complexity
+  tracts, not cassettes.
+- **The phase window.** The window of the unit (exact column, ±1, ±2, or
+  about 15% of a long unit) in which most copies carry a site, the
+  narrowest such window, described as "exact" or "±k (spread s)". Also
+  reported:
+  - the concentration: the share of the sites inside that window;
+  - the share of the unit's columns used.
+
+Kinds follow from this:
+
+| kind | meaning |
+|---|---|
+| periodic | inherited, kept by at least half the copies |
+| degenerate | inherited, kept by 20-50% of copies, or by at least two |
+| unit variant | not in the consensus, gained at one place in at least three copies |
+| unit-specific | in one or two copies |
+| scattered | no consistent place |
+| throughout the unit | composition-driven |
+
+A repeat is an ELM cassette when it has at least two complete copies and a
+periodic, degenerate or unit-variant motif.
+
+**Optional statistics** (`--motif-stats`). The window's binomial tail, with
+the class's expected rate under the cassette's own composition, is still
+computed. With the flag it is printed per motif and given E- and q-values
+as a family. The report carries a caveat with it: in a repeat made by
+copying, small p-values mostly restate that the sequence repeats and are
+not evidence of function. It decides nothing.
+
+On the test proteins:
+
+- **Phactr1:** RPEL is inherited (consensus column 10), exact in 3 of 4
+  copies and kept by every complete copy.
+- **RNA polymerase II CTD:** the SH3 and Arc patterns are inherited, exact
+  in 50-51 of 55 copies, and lost from copies 51 and 54. The known
+  lysine-containing distal heptads appear as **gains in copies 33-51**
+  (SPTSPK, CDK SPxK; KYSPTSP, SH3 class 1), each 1-3 residues from the
+  consensus against 15% background divergence.
+- **Eps15R:** DPF pairs are inherited and exact.
 
 ## Charge patterning: a repeat layer in the charge alphabet (prototype)
 

@@ -104,6 +104,8 @@ struct Options {
     search_space: Option<usize>,
     /// Most scrambles per charge test before the tail is extrapolated
     max_scrambles: usize,
+    /// Report the motif phase statistics (off by default: see render)
+    motif_stats: bool,
     input: String,
 }
 
@@ -119,6 +121,7 @@ fn parse_args(args: Vec<String>) -> Options {
         all_repeats: false,
         search_space: None,
         max_scrambles: CHARGE_MAX_SCRAMBLES,
+        motif_stats: false,
         input: String::new(),
     };
     let mut i = 1;
@@ -151,6 +154,7 @@ fn parse_args(args: Vec<String>) -> Options {
             }
             "--include-ordered" => o.include_ordered = true,
             "--all-repeats" => o.all_repeats = true,
+            "--motif-stats" => o.motif_stats = true,
             "--max-scrambles" => {
                 o.max_scrambles = value(i).parse().expect("--max-scrambles N");
                 i += 1;
@@ -164,7 +168,7 @@ fn parse_args(args: Vec<String>) -> Options {
         i += 1;
     }
     if o.input.is_empty() {
-        eprintln!("usage: ostinato PROTEINS.fasta [--library FILE] [--disorder SCORES.tsv] [--shuffles N] [--threshold Z] [--tsv DIR] [--json DIR] [--include-ordered] [--all-repeats] [-Z N] [--max-scrambles N]");
+        eprintln!("usage: ostinato PROTEINS.fasta [--library FILE] [--disorder SCORES.tsv] [--shuffles N] [--threshold Z] [--tsv DIR] [--json DIR] [--include-ordered] [--all-repeats] [-Z N] [--max-scrambles N] [--motif-stats]");
         std::process::exit(2);
     }
     o
@@ -939,21 +943,24 @@ pub fn run(args: Vec<String>) {
     for (_, r) in reports.iter_mut() {
         choose(r);
     }
-    // Stage B: the phase family, over the chosen placements
-    family(
-        "motif phase in cassettes",
-        reports
-            .iter_mut()
-            .flat_map(|(_, r)| {
-                r.cassettes.iter_mut().flat_map(|c| {
-                    c.placements
-                        .iter_mut()
-                        .filter(|p| p.0.testable())
-                        .map(|p| &mut p.2)
+    // Stage B (optional): the phase family, over the chosen placements.
+    // Not a criterion for anything: see render's caveat.
+    if o.motif_stats {
+        family(
+            "motif phase in cassettes (descriptive)",
+            reports
+                .iter_mut()
+                .flat_map(|(_, r)| {
+                    r.cassettes.iter_mut().flat_map(|c| {
+                        c.placements
+                            .iter_mut()
+                            .filter(|p| p.0.testable())
+                            .map(|p| &mut p.2)
+                    })
                 })
-            })
-            .collect(),
-    );
+                .collect(),
+        );
+    }
     // Pass 2b: every decision that follows from the calls
     for (k, r) in reports.iter_mut() {
         finalize(r, records[*k].sequence.as_bytes(), &matrix, &o);
@@ -969,7 +976,7 @@ pub fn run(args: Vec<String>) {
     }
 
     for (_, r) in &reports {
-        print!("{}", render(r));
+        print!("{}", render(r, o.motif_stats));
     }
     if let Some(dir) = &o.tsv {
         write_tsv(dir, reports.iter().map(|r| &r.1)).expect("tsv");
@@ -1070,6 +1077,8 @@ fn analyse(
             )
         })
         .collect();
+    let site_classes: std::collections::HashSet<&str> =
+        site_spans.keys().map(|c| c.as_str()).collect();
     let composition = stats::composition(seq, global, 20.0);
     let mut cumulative: HashMap<String, std::rc::Rc<Vec<f64>>> = HashMap::new();
     let mut cumulative_for =
@@ -1096,6 +1105,27 @@ fn analyse(
                 })
                 .clone()
         };
+
+    // A class's expected matches over first..=last (1-based): under the
+    // protein's composition, and under that stretch's own composition
+    let expected_in = |class: &str,
+                       first: usize,
+                       last: usize,
+                       cumulative_for: &mut CumulativeFor,
+                       cache: &mut HashMap<String, stats::ModelCache>|
+     -> (f64, f64) {
+        let cum = cumulative_for(class, cache);
+        let expected = cum[last] - cum[first - 1];
+        let model = &models[class];
+        let mc = cache
+            .entry(class.to_string())
+            .or_insert_with(|| model.cache());
+        let local_composition = stats::composition(&seq[first - 1..last], global, 20.0);
+        (
+            expected,
+            model.expected_matches(mc, &local_composition, last - first + 1),
+        )
+    };
 
     // Coiled-coil-like segments, with modification sites by heptad position
     let heptad_sites = |start: usize, end: usize, register: usize| {
@@ -1414,9 +1444,15 @@ fn analyse(
                 })
                 .map(|g| {
                     let types = cassettes::unit_types(&g, residues);
-                    let motifs = place_motifs(&g, &site_spans, &mut |c: &str| {
-                        cumulative_for(c, model_caches)
-                    });
+                    let motifs = place_motifs(
+                        &g,
+                        seq,
+                        &site_spans,
+                        &consensus_matches(assigner, caches, &g, &site_classes),
+                        &mut |c: &str, first: usize, last: usize| {
+                            expected_in(c, first, last, &mut cumulative_for, model_caches)
+                        },
+                    );
                     (g, types, motifs)
                 });
             let subunits = cassettes::sub_units(
@@ -1432,9 +1468,15 @@ fn analyse(
             c.composite_sig = subunits
                 .as_ref()
                 .map_or(Sig::default(), |su| Sig::new(su.alternation.p));
-            let base_motifs = place_motifs(&base, &site_spans, &mut |c: &str| {
-                cumulative_for(c, model_caches)
-            });
+            let base_motifs = place_motifs(
+                &base,
+                seq,
+                &site_spans,
+                &consensus_matches(assigner, caches, &base, &site_classes),
+                &mut |c: &str, first: usize, last: usize| {
+                    expected_in(c, first, last, &mut cumulative_for, model_caches)
+                },
+            );
             c.alternatives = Some(Alternatives {
                 base,
                 base_types,
@@ -1595,6 +1637,10 @@ fn analyse(
     report
 }
 
+/// A class's cumulative expected matches along the protein
+type CumulativeFor<'a> =
+    dyn FnMut(&str, &mut HashMap<String, stats::ModelCache>) -> std::rc::Rc<Vec<f64>> + 'a;
+
 /// Pass 2a, after the run-wide calls on repeats, unit subtypes and
 /// sub-units: drop repeats not called, choose each cassette's alignment
 /// (grown to a composite unit when its subtypes are called and regular),
@@ -1658,8 +1704,10 @@ fn finalize(report: &mut ProteinReport, seq: &[u8], matrix: &Matrix, o: &Options
         if let Some(alignment) = &c.alignment {
             let mut elm_bearing = false;
             let mut motifs = Vec::new();
-            for (m, expected, sig) in c.placements.iter_mut() {
-                m.reclassify(sig.called(FDR));
+            for (m, expected, _) in c.placements.iter_mut() {
+                // Kinds come from the motif's history against the consensus
+                // unit (set when placed); the optional phase statistics
+                // don't change them
                 elm_bearing |= matches!(
                     m.kind,
                     MotifKind::Periodic | MotifKind::Degenerate | MotifKind::Variant
@@ -1672,6 +1720,7 @@ fn finalize(report: &mut ProteinReport, seq: &[u8], matrix: &Matrix, o: &Options
                     MotifKind::Periodic | MotifKind::Degenerate | MotifKind::Variant => true,
                     MotifKind::UnitSpecific => *expected < 0.2 || surprising,
                     MotifKind::Scattered => surprising,
+                    MotifKind::Throughout => true,
                 };
                 if keep {
                     motifs.push((m.clone(), *expected));
@@ -1682,8 +1731,9 @@ fn finalize(report: &mut ProteinReport, seq: &[u8], matrix: &Matrix, o: &Options
                     MotifKind::Periodic => 0,
                     MotifKind::Degenerate => 1,
                     MotifKind::Variant => 2,
-                    MotifKind::Scattered => 3,
-                    MotifKind::UnitSpecific => 4,
+                    MotifKind::UnitSpecific => 3,
+                    MotifKind::Scattered => 4,
+                    MotifKind::Throughout => 5,
                 };
                 rank(&a.0)
                     .cmp(&rank(&b.0))
@@ -1893,8 +1943,10 @@ fn finalize(report: &mut ProteinReport, seq: &[u8], matrix: &Matrix, o: &Options
 /// expected sites over the cassette
 fn place_motifs(
     alignment: &cassettes::Alignment,
+    seq: &[u8],
     site_spans: &HashMap<String, Vec<(usize, usize)>>,
-    cumulative: &mut dyn FnMut(&str) -> std::rc::Rc<Vec<f64>>,
+    consensus: &HashMap<String, Vec<usize>>,
+    expected: &mut dyn FnMut(&str, usize, usize) -> (f64, f64),
 ) -> Vec<(MotifInCassette, f64)> {
     let mut out = Vec::new();
     let (Some(first), Some(last)) = (alignment.units.first(), alignment.units.last()) else {
@@ -1904,11 +1956,48 @@ fn place_motifs(
     let mut classes: Vec<&String> = site_spans.keys().collect();
     classes.sort();
     for class in classes {
-        let Some(m) = cassettes::motif_in_cassette(class, &site_spans[class], alignment) else {
+        // The phase test's null rate: the class's expected matches under
+        // the cassette's own composition (or the protein's, if higher), so
+        // a composition-rich repeat isn't credited for motifs its
+        // composition makes common
+        let (expected, local) = expected(class, first, last);
+        let rate = expected.max(local);
+        let Some(mut m) = cassettes::motif_in_cassette(class, &site_spans[class], alignment, rate)
+        else {
             continue;
         };
-        let cum = cumulative(class);
-        out.push((m, cum[last] - cum[first - 1]));
+        // Against the consensus unit: inherited, lost, gained
+        let columns = consensus.get(class.as_str()).cloned().unwrap_or_default();
+        let history = cassettes::history(&m, alignment, seq, &columns);
+        m.classify(history);
+        out.push((m, expected));
+    }
+    out
+}
+
+/// Where each class matches the consensus unit, as columns: the consensus
+/// is read twice so motifs spanning the end of the unit count
+fn consensus_matches(
+    assigner: &Assigner,
+    caches: &mut melm::assign::Caches,
+    alignment: &cassettes::Alignment,
+    classes: &std::collections::HashSet<&str>,
+) -> HashMap<String, Vec<usize>> {
+    let unit: String = alignment
+        .columns
+        .iter()
+        .map(|c| c.consensus as char)
+        .collect();
+    let twice = format!("{unit}{unit}");
+    let mut out: HashMap<String, Vec<usize>> = HashMap::new();
+    for a in assigner.assign_only(caches, &twice, &Regions::default(), classes) {
+        let start = a.start - 1;
+        if start < alignment.period {
+            let columns = out.entry(a.elm).or_default();
+            if !columns.contains(&start) {
+                columns.push(start);
+            }
+        }
     }
     out
 }
@@ -2333,7 +2422,7 @@ fn architecture(r: &ProteinReport) -> String {
     out
 }
 
-fn render(r: &ProteinReport) -> String {
+fn render(r: &ProteinReport, motif_stats: bool) -> String {
     let mut out = String::new();
     let _ = writeln!(
         out,
@@ -2478,51 +2567,99 @@ fn render(r: &ProteinReport) -> String {
         let _ = writeln!(out, "Category: {category}");
         out += &c.cartoon;
         if !c.motifs.is_empty() {
+            // Motifs against the consensus unit: repeats are made by copying
+            // a unit, so a motif in the consensus is inherited by every copy;
+            // copies that lost it, and sites gained in some copies, are the
+            // informative part
+            let n = a.units.len();
             let _ = writeln!(
                 out,
-                "{:<26} {:<13} {:>5} {:>6} {:>7} {:>9} {:>9} {:>4} {:>6} {:>9} {:>6} {:>6}",
-                "class",
-                "kind",
-                "sites",
-                "units",
-                "expect",
-                "phase R",
-                "phase p",
-                "/u",
-                "col",
-                "modulo p",
-                "space",
-                "agree"
+                "{:<26} {:<19} {:>6} {:>7} {:>16} {:>6} {:>5} {:>5}  against the consensus unit",
+                "class", "kind", "copies", "expect", "phase", "in", "conc", "cols"
             );
+            // Copy numbers (1-based); a long list is summarised
+            let copies = |list: &[usize]| -> String {
+                let shown: Vec<String> = list.iter().take(8).map(|u| (u + 1).to_string()).collect();
+                if list.len() > 8 {
+                    format!("{} of {n} ({}, ...)", list.len(), shown.join(","))
+                } else {
+                    shown.join(",")
+                }
+            };
             for (m, expected) in &c.motifs {
+                let h = &m.history;
+                let story = match m.kind {
+                    MotifKind::Throughout => format!(
+                        "sites start at {:.0}% of the unit's columns: the composition makes it common",
+                        h.columns_used * 100.0
+                    ),
+                    _ if !h.consensus_columns.is_empty() && !h.carried.is_empty() => {
+                        let mut t = format!(
+                            "in the consensus (column {})",
+                            h.consensus_columns.iter().map(|c| c.to_string()).collect::<Vec<_>>().join(",")
+                        );
+                        if h.lost.is_empty() {
+                            t += ", kept by every complete copy";
+                        } else {
+                            t += &format!(", lost from copies {}", copies(&h.lost));
+                        }
+                        if !h.gains.is_empty() {
+                            t += &match h.gains.len() { 1 => "; also gained once elsewhere".to_string(), k => format!("; also gained {k} times elsewhere") };
+                        }
+                        t
+                    }
+                    _ => {
+                        let mut gained: Vec<usize> = h.gains.iter().map(|g| g.unit).collect();
+                        gained.sort_unstable();
+                        gained.dedup();
+                        format!("not in the consensus; gained in copies {}", copies(&gained))
+                    }
+                };
                 let _ = writeln!(
                     out,
-                    "{:<26} {:<13} {:>5} {:>3}/{:<2} {:>7.2} {:>9.2} {:>9.1e} {:>4} {:>6} {:>9.1e} {:>5.1}p {:>5.2}x",
+                    "{:<26} {:<19} {:>3}/{:<2} {:>7.2} {:>16} {:>3}/{:<2} {:>5.2} {:>5.2}  {}",
                     m.class,
                     m.kind.label(),
-                    m.sites.len(),
                     m.units_with,
-                    a.units.len(),
+                    n,
                     expected,
-                    m.phase_r,
-                    m.phase_p,
-                    m.per_unit,
-                    m.column,
-                    m.modulo_p,
-                    m.spacing_periods,
-                    m.relative_conservation
+                    m.phase.describe(),
+                    m.phase.units_in,
+                    n,
+                    h.concentration,
+                    h.columns_used,
+                    story
                 );
-                if !m.missing_units.is_empty() && m.kind == MotifKind::Periodic {
-                    let missing: Vec<String> = m
-                        .missing_units
-                        .iter()
-                        .map(|u| format!("{}-{}", a.units[*u].start, a.units[*u].end))
-                        .collect();
-                    let _ = writeln!(out, "{:>28}missing from units {}", "", missing.join(", "));
+                if m.kind != MotifKind::Throughout {
+                    for g in &h.gains {
+                        let _ = writeln!(
+                            out,
+                            "{:>28}gained in copy {}/{} at {}-{} (column {}): {}, {} of {} residues changed from the consensus (copies differ from it at {:.0}% of residues); melm probability {:.1e}, expected {:.2} times in this protein",
+                            "",
+                            g.unit + 1,
+                            n,
+                            g.start,
+                            g.end,
+                            g.column,
+                            g.peptide,
+                            g.changes,
+                            g.length,
+                            h.divergence * 100.0,
+                            g.probability,
+                            g.expected_in_protein
+                        );
+                    }
                 }
-                if m.kind == MotifKind::UnitSpecific {
-                    let at: Vec<String> = m.sites.iter().map(|s| s.to_string()).collect();
-                    let _ = writeln!(out, "{:>28}one-off at {}", "", at.join(", "));
+            }
+            if motif_stats {
+                let _ = writeln!(
+                    out,
+                    "Phase statistics (--motif-stats): chance that this many copies have a site in one window, given how often the class matches by chance. In a repeat made by copying a unit, a motif in the unit is in phase by inheritance, so small p-values mostly restate that the sequence repeats: they are not evidence of function."
+                );
+                for (m, _) in &c.motifs {
+                    if let Some(p) = c.placements.iter().find(|p| p.0.class == m.class) {
+                        let _ = writeln!(out, "  {:<26} {}", m.class, sig_text(&p.2));
+                    }
                 }
             }
         }
@@ -2697,6 +2834,11 @@ fn write_tsv<'a>(
     let mut coclusters = std::fs::File::create(format!("{dir}/coclusters.tsv"))?;
     let mut coiled = std::fs::File::create(format!("{dir}/coiled_coils.tsv"))?;
     let mut charge = std::fs::File::create(format!("{dir}/charge_patterns.tsv"))?;
+    let mut gains = std::fs::File::create(format!("{dir}/cassette_gains.tsv"))?;
+    writeln!(
+        gains,
+        "cassette\tclass\tkind\tcopy\tcopies\tstart\tend\tcolumn\tpeptide\tchanged\tlength\tcopy_divergence\tmelm_probability\texpected_in_protein"
+    )?;
     writeln!(
         charge,
         "protein\tname\tstart\tend\tfcr\tncpr\tblocks\tblocks_in_scrambles\tsign_changes\tblocks_p\tblocks_e\tblocks_q\tsign_blocks_p\tsign_changes_p\tarrangement_p\tarrangement_e\tarrangement_q\tscrambles_full\tscrambles_signs\textrapolated\tblock_layout"
@@ -2706,7 +2848,7 @@ fn write_tsv<'a>(
         "protein\tstart\tend\theptad_score\tdisorder\tcomplexity\tmod_sites\toverlapping_clusters"
     )?;
     writeln!(cassettes, "cassette\tprotein\tstart\tend\tperiod\tmax_z\tunits\tdisorder\tcomplexity\theptad\tkind\tclass\tperiodic_motifs")?;
-    writeln!(motifs, "cassette\tclass\tkind\tsites\tunits_with\tunits\texpected\tphase_r\tphase_p\tper_unit\tcolumn\tmodulo_r\tmodulo_p\tmean_spacing\tspacing_periods\trelative_conservation\tsite_starts")?;
+    writeln!(motifs, "cassette\tclass\tkind\tsites\tunits_with\tunits\texpected\tphase_r\tphase_p\tphase_e\tphase_q\tphase_window\tphase_exact\tphase_spread\tunits_in_phase\tconcentration\tcolumns_used\tconsensus_columns\tcopies_carrying\tcopies_lost\tgains\tper_unit\tcolumn\tmodulo_r\tmodulo_p\tmean_spacing\tspacing_periods\trelative_conservation\tsite_starts")?;
     writeln!(clusters, "protein\tclass\tstart\tend\tsites\texpected\tscore\tp_block\tdisorder\tmean_spacing\tspacing_sd\tspacing_cv\tcassette\tspacing_periods\trelation\tsite_starts")?;
     writeln!(
         coclusters,
@@ -2765,12 +2907,51 @@ fn write_tsv<'a>(
                 c.class(),
                 periodic.join(",")
             )?;
+            for (m, _) in c
+                .motifs
+                .iter()
+                .filter(|m| m.0.kind != MotifKind::Throughout)
+            {
+                for g in &m.history.gains {
+                    writeln!(
+                        gains,
+                        "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.3}\t{:.3e}\t{:.3e}",
+                        c.id,
+                        m.class,
+                        m.kind.label(),
+                        g.unit + 1,
+                        units,
+                        g.start,
+                        g.end,
+                        g.column,
+                        g.peptide,
+                        g.changes,
+                        g.length,
+                        m.history.divergence,
+                        g.probability,
+                        g.expected_in_protein
+                    )?;
+                }
+            }
             for (m, e) in &c.motifs {
                 let starts: Vec<String> = m.sites.iter().map(|s| s.to_string()).collect();
+                let sig = c
+                    .placements
+                    .iter()
+                    .find(|p| p.0.class == m.class)
+                    .map_or(Sig::default(), |p| p.2);
                 writeln!(
                     motifs,
-                    "{}\t{}\t{}\t{}\t{}\t{}\t{:.4}\t{:.3}\t{:.3e}\t{}\t{}\t{:.3}\t{:.3e}\t{:.2}\t{:.3}\t{:.3}\t{}",
-                    c.id, m.class, m.kind.label(), m.sites.len(), m.units_with, units, e, m.phase_r, m.phase_p, m.per_unit, m.column, m.modulo_r, m.modulo_p, m.mean_spacing, m.spacing_periods, m.relative_conservation, starts.join(",")
+                    "{}\t{}\t{}\t{}\t{}\t{}\t{:.4}\t{:.3}\t{:.3e}\t{:.3e}\t{:.3e}\t{}\t{}\t{:.2}\t{}\t{:.3}\t{:.3}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.3}\t{:.3e}\t{:.2}\t{:.3}\t{:.3}\t{}",
+                    c.id, m.class, m.kind.label(), m.sites.len(), m.units_with, units, e, m.phase_r, m.phase_p, sig.e, sig.q,
+                    m.phase.width, m.phase.exact, m.phase.spread, m.phase.units_in,
+                    m.history.concentration, m.history.columns_used,
+                    m.history.consensus_columns.iter().map(|c| c.to_string()).collect::<Vec<_>>().join(","),
+                    m.history.carried.len(),
+                    m.history.lost.iter().map(|u| (u + 1).to_string()).collect::<Vec<_>>().join(","),
+                    m.history.gains.len(),
+                    m.per_unit, m.phase.centre,
+                    m.modulo_r, m.modulo_p, m.mean_spacing, m.spacing_periods, m.relative_conservation, starts.join(",")
                 )?;
             }
         }
@@ -2937,7 +3118,12 @@ fn write_json<'a>(
             let motifs: Vec<serde_json::Value> = c
                 .motifs
                 .iter()
-                .map(|(m, e)| serde_json::json!({"class": m.class, "kind": m.kind.label(), "spans": m.spans, "units_with": m.units_with, "phase_p": m.phase_p, "expected": e}))
+                .map(|(m, e)| serde_json::json!({"class": m.class, "kind": m.kind.label(), "spans": m.spans, "units_with": m.units_with, "phase_p": m.phase_p,
+                    "phase": {"window": m.phase.width, "centre": m.phase.centre, "exact": m.phase.exact, "spread": m.phase.spread, "units_in": m.phase.units_in},
+                    "history": {"consensus_columns": m.history.consensus_columns, "carried": m.history.carried, "lost": m.history.lost,
+                        "concentration": m.history.concentration, "columns_used": m.history.columns_used, "divergence": m.history.divergence,
+                        "gains": m.history.gains.iter().map(|g| serde_json::json!({"copy": g.unit + 1, "start": g.start, "end": g.end, "column": g.column,
+                            "peptide": g.peptide, "changed": g.changes, "length": g.length, "melm_probability": g.probability, "expected_in_protein": g.expected_in_protein})).collect::<Vec<_>>()}, "expected": e}))
                 .collect();
             let doc = serde_json::json!({
                 "cassette": c.id, "protein": r.accession, "name": r.name, "start": c.start, "end": c.end,

@@ -458,19 +458,205 @@ pub struct MotifInCassette {
     pub units: Vec<usize>,
     /// Units in the cassette
     pub n_units: usize,
+    /// The phase window: where in the unit most copies carry a site, and
+    /// how tightly
+    pub phase: PhaseTest,
+    /// Against the repeat's consensus unit: inherited, lost and gained
+    pub history: History,
+}
+
+/// A motif site in a copy where the consensus unit has none: gained after
+/// the copies diverged
+#[derive(Debug, Clone, Default)]
+pub struct Gain {
+    /// Copy (0-based unit index) and site (1-based protein positions)
+    pub unit: usize,
+    pub start: usize,
+    pub end: usize,
+    /// Column of the unit where the site starts
+    pub column: usize,
+    /// Residues of the site that differ from the consensus (or are
+    /// insertions relative to it), out of `length`
+    pub changes: usize,
+    pub length: usize,
+    /// The site's residues, melm's probability of them (from amino acid
+    /// frequencies) and so how often they'd occur by chance in a protein
+    /// this long
+    pub peptide: String,
+    pub probability: f64,
+    pub expected_in_protein: f64,
+}
+
+/// A motif against the repeat's consensus unit. Repeats arise by copying a
+/// unit, so a motif in the consensus is inherited by every copy: the
+/// informative parts are the copies that lost it and the copies that
+/// gained a site the consensus lacks.
+#[derive(Debug, Clone, Default)]
+pub struct History {
+    /// Columns of the consensus unit where the class matches
+    pub consensus_columns: Vec<usize>,
+    /// Copies with a site within two columns of a consensus match
+    pub carried: Vec<usize>,
+    /// Complete copies without one
+    pub lost: Vec<usize>,
+    /// Sites away from every consensus match
+    pub gains: Vec<Gain>,
+    /// Fraction of the unit's columns where some copy has a site starting:
+    /// near 1 when the composition makes the motif match anywhere
+    pub columns_used: f64,
+    /// Fraction of the sites inside the main phase window
+    pub concentration: f64,
+    /// Fraction of the copies' residues that differ from the consensus
+    /// (or are insertions): how far copies have drifted, the background
+    /// for judging how many changes a gain needed
+    pub divergence: f64,
+}
+
+/// Compare a placed motif with the consensus unit. `consensus_columns` are
+/// the columns where the class matches the consensus (read circularly);
+/// `seq` is the whole protein.
+pub fn history(
+    m: &MotifInCassette,
+    alignment: &Alignment,
+    seq: &[u8],
+    consensus_columns: &[usize],
+) -> History {
+    let period = alignment.period.max(1);
+    let distance = |a: usize, b: usize| {
+        let d = a.abs_diff(b);
+        d.min(period - d)
+    };
+    let near_consensus = |c: usize| consensus_columns.iter().any(|&k| distance(c, k) <= 2);
+    let places: Vec<(usize, usize, Place)> = m
+        .spans
+        .iter()
+        .filter_map(|&(s, e)| alignment.place(s).map(|pl| (s, e, pl)))
+        .collect();
+    let mut carried: Vec<usize> = places
+        .iter()
+        .filter(|(_, _, pl)| near_consensus(pl.column))
+        .map(|(_, _, pl)| pl.unit)
+        .collect();
+    carried.sort_unstable();
+    carried.dedup();
+    // Complete copies: residues in at least 70% of the columns
+    let mut filled = vec![0usize; alignment.units.len()];
+    for pl in alignment.places.iter().filter(|pl| !pl.inserted) {
+        filled[pl.unit] += 1;
+    }
+    let lost: Vec<usize> = if consensus_columns.is_empty() {
+        Vec::new()
+    } else {
+        (0..alignment.units.len())
+            .filter(|&u| filled[u] as f64 >= 0.7 * period as f64 && !carried.contains(&u))
+            .collect()
+    };
+    let changes_in = |start: usize, end: usize| -> usize {
+        (start..=end)
+            .filter(|&pos| match alignment.place(pos) {
+                Some(pl) if !pl.inserted => {
+                    seq.get(pos - 1).map(|r| r.to_ascii_uppercase())
+                        != Some(alignment.columns[pl.column].consensus)
+                }
+                _ => true,
+            })
+            .count()
+    };
+    let gains: Vec<Gain> = places
+        .iter()
+        .filter(|(_, _, pl)| !near_consensus(pl.column))
+        .map(|&(start, end, pl)| {
+            let peptide = String::from_utf8_lossy(&seq[start - 1..end.min(seq.len())]).to_string();
+            let probability = crate::assign::score(&peptide).0;
+            Gain {
+                unit: pl.unit,
+                start,
+                end,
+                column: pl.column,
+                changes: changes_in(start, end),
+                length: end - start + 1,
+                expected_in_protein: probability
+                    * (seq.len() + 1).saturating_sub(end - start + 1) as f64,
+                peptide,
+                probability,
+            }
+        })
+        .collect();
+    let mut columns: Vec<usize> = places.iter().map(|(_, _, pl)| pl.column).collect();
+    columns.sort_unstable();
+    columns.dedup();
+    let in_window = places
+        .iter()
+        .filter(|(_, _, pl)| distance(pl.column, m.phase.centre) <= m.phase.width / 2)
+        .count();
+    let differing = alignment
+        .places
+        .iter()
+        .enumerate()
+        .filter(|(k, pl)| {
+            pl.inserted
+                || seq
+                    .get(alignment.offset + k - 1)
+                    .map(|r| r.to_ascii_uppercase())
+                    != Some(alignment.columns[pl.column].consensus)
+        })
+        .count();
+    History {
+        consensus_columns: consensus_columns.to_vec(),
+        carried,
+        lost,
+        gains,
+        columns_used: columns.len() as f64 / period as f64,
+        concentration: in_window as f64 / places.len().max(1) as f64,
+        divergence: differing as f64 / alignment.places.len().max(1) as f64,
+    }
 }
 
 impl MotifInCassette {
-    /// Whether the phase test applies (at least 3 sites)
+    /// Whether the phase test applies (sites in at least two units)
     pub fn testable(&self) -> bool {
-        self.sites.len() >= 3
+        self.units.len() >= 2
+    }
+
+    /// Set the kind from the motif's history against the consensus unit:
+    /// inherited (periodic, or degenerate where copies lost it), gained in
+    /// a subset of copies at a consistent place (unit variant) or in one or
+    /// two (unit-specific), scattered, or throughout the unit
+    pub fn classify(&mut self, history: History) {
+        let n = self.n_units.max(1);
+        self.kind = if history.columns_used >= 0.5 && self.sites.len() >= 3 {
+            MotifKind::Throughout
+        } else if !history.consensus_columns.is_empty() && !history.carried.is_empty() {
+            let carried = history.carried.len() as f64 / n as f64;
+            if carried >= 0.5 {
+                MotifKind::Periodic
+            } else if carried >= 0.2 || history.carried.len() >= 2 {
+                MotifKind::Degenerate
+            } else {
+                MotifKind::UnitSpecific
+            }
+        } else if self.phase.units_in >= 3 {
+            MotifKind::Variant
+        } else if self.units.len() <= 2 {
+            MotifKind::UnitSpecific
+        } else {
+            MotifKind::Scattered
+        };
+        self.missing_units = if matches!(self.kind, MotifKind::Periodic | MotifKind::Degenerate) {
+            history.lost.clone()
+        } else {
+            Vec::new()
+        };
+        self.history = history;
     }
 
     /// Set the kind from a phase call made elsewhere (e.g. at a false
     /// discovery rate over a whole run)
     pub fn reclassify(&mut self, coherent: bool) {
         let coherent = coherent && self.testable();
-        self.kind = kind_of(coherent, self.occupancy, self.units.len(), self.n_units);
+        // Occupancy of the in-phase window: units with a site there
+        let in_phase = self.phase.units_in as f64 / self.n_units.max(1) as f64;
+        self.kind = kind_of(coherent, in_phase, self.units.len(), self.n_units);
         self.missing_units = if matches!(self.kind, MotifKind::Periodic | MotifKind::Degenerate) {
             (0..self.n_units)
                 .filter(|u| !self.units.contains(u))
@@ -509,6 +695,10 @@ pub enum MotifKind {
     UnitSpecific,
     /// Several units, no consistent position
     Scattered,
+    /// Matching throughout the unit: the repeat's composition makes the
+    /// motif common (a PxxP pattern in a proline-rich run), not a place in
+    /// the unit
+    Throughout,
 }
 
 impl MotifKind {
@@ -519,6 +709,7 @@ impl MotifKind {
             MotifKind::Variant => "unit variant",
             MotifKind::UnitSpecific => "unit-specific",
             MotifKind::Scattered => "scattered",
+            MotifKind::Throughout => "throughout the unit",
         }
     }
 }
@@ -528,6 +719,7 @@ pub fn motif_in_cassette(
     class: &str,
     spans: &[(usize, usize)],
     alignment: &Alignment,
+    expected: f64,
 ) -> Option<MotifInCassette> {
     let first = alignment.units.first()?.start;
     let last = alignment.units.last()?.end;
@@ -560,18 +752,12 @@ pub fn motif_in_cassette(
     let per_unit = (1..=HARMONICS)
         .min_by(|&a, &b| at(&angles, a).1.partial_cmp(&at(&angles, b).1).unwrap())
         .unwrap();
-    let (mut phase_r, phase_p) = at(&angles, per_unit);
-    let mut phase_p = (phase_p * HARMONICS as f64).min(1.0);
-    let mut per_unit = per_unit;
-    // Short cassettes: Rayleigh can't reach significance with 3-4 sites
-    // even when they sit in the same column, so also test exactly how
-    // likely that many units are to put a site in the same column window
-    let exact = same_column_p(&places, alignment.period);
-    if exact < phase_p {
-        phase_p = exact;
-        per_unit = 1;
-        phase_r = at(&angles, 1).0;
-    }
+    // Rayleigh's mean resultant length (at the best of harmonics 1-3, so
+    // two sites per unit show as 2 per unit) describes how tight the phase
+    // is; the test itself is the rate-aware window test
+    let (phase_r, _) = at(&angles, per_unit);
+    let phase = phase_test(&places, alignment.period, alignment.units.len(), expected);
+    let phase_p = phase.p;
     let (modulo_r, modulo_p) = at(&modulo, per_unit);
     let modulo_p = (modulo_p * HARMONICS as f64).min(1.0);
     let mut units: Vec<usize> = places.iter().map(|pl| pl.unit).collect();
@@ -610,8 +796,14 @@ pub fn motif_in_cassette(
     let relative_conservation = mean_cov / alignment.mean_information().max(1e-9);
     // Coherent: significant, or (for short cassettes with few sites, where
     // the test has little power) very tightly phased and nominally significant
-    let coherent = inside.len() >= 3 && (phase_p <= 0.01 || (phase_r >= 0.9 && phase_p <= 0.05));
-    let kind = kind_of(coherent, occupancy, units.len(), n_units);
+    // A provisional call; a run applies its own (false discovery rate)
+    let coherent = phase.units_in >= 2 && phase_p <= 0.01;
+    let kind = kind_of(
+        coherent,
+        phase.units_in as f64 / n_units as f64,
+        units.len(),
+        n_units,
+    );
     let missing_units = if matches!(kind, MotifKind::Periodic | MotifKind::Degenerate) {
         (0..n_units).filter(|u| !units.contains(u)).collect()
     } else {
@@ -636,41 +828,152 @@ pub fn motif_in_cassette(
         missing_units,
         units,
         n_units,
+        phase,
+        history: History::default(),
     })
 }
 
-/// Chance that as many units as observed put a site within one column
-/// window (±1 column, or the same column for periods under 10), if each
-/// unit's site fell in a uniformly random column: the binomial tail at the
-/// best window, times the number of windows
-fn same_column_p(places: &[Place], period: usize) -> f64 {
-    let mut first: Vec<(usize, usize)> = Vec::new(); // (unit, column)
-    for pl in places {
-        if !first.iter().any(|f| f.0 == pl.unit) {
-            first.push((pl.unit, pl.column));
+/// Where a class's sites sit in the unit, allowing some jiggle: the
+/// window of the unit (exact column, ±1, ±2, or about 15% of a long unit)
+/// in which most copies carry a site (the narrowest such window), and,
+/// optionally reported, how surprising that is given how often the class
+/// matches by chance. In a duplicated repeat a motif in the unit sits in
+/// phase by inheritance, so the p-value mostly restates that the sequence
+/// repeats: it is a description, not evidence of function.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PhaseTest {
+    /// Binomial tail of the best window, Bonferroni over window positions
+    /// and widths
+    pub p: f64,
+    /// Width of the best window in columns (1 = exact) and its centre column
+    pub width: usize,
+    pub centre: usize,
+    /// Units with a site in the window
+    pub units_in: usize,
+    /// Every in-window site at one column, and the mean distance (columns)
+    /// of the in-window sites from the commonest column
+    pub exact: bool,
+    pub spread: f64,
+}
+
+impl PhaseTest {
+    /// How tightly the sites are phased, for reports
+    pub fn describe(&self) -> String {
+        if self.units_in < 2 {
+            "-".to_string()
+        } else if self.exact {
+            "exact".to_string()
+        } else {
+            format!("±{} (spread {:.1})", self.width / 2, self.spread)
         }
     }
-    let k = first.len();
-    if k < 3 || period < 3 {
+}
+
+/// Upper tail P(X >= k) of Binomial(n, q)
+fn binomial_upper(n: usize, k: usize, q: f64) -> f64 {
+    if k == 0 {
         return 1.0;
     }
-    let half = if period >= 10 { 1 } else { 0 };
-    let width = 2 * half + 1;
-    let within = |c: usize, centre: usize| {
-        let d = c.abs_diff(centre);
-        d.min(period - d) <= half
+    if k > n || q <= 0.0 {
+        return 0.0;
+    }
+    if q >= 1.0 {
+        return 1.0;
+    }
+    let ln_choose =
+        |n: usize, j: usize| -> f64 { (1..=j).map(|i| ((n - j + i) as f64 / i as f64).ln()).sum() };
+    (k..=n)
+        .map(|j| (ln_choose(n, j) + j as f64 * q.ln() + (n - j) as f64 * (1.0 - q).ln()).exp())
+        .sum::<f64>()
+        .min(1.0)
+}
+
+/// Test whether a class's sites (placed in the aligned unit) fall in one
+/// window of the unit in more units than chance gives. `expected` is the
+/// class's expected matches over the whole cassette under the null (the
+/// cassette's own composition), so rare motifs need fewer units than
+/// common ones. Each unit counts once per window.
+pub fn phase_test(places: &[Place], period: usize, n_units: usize, expected: f64) -> PhaseTest {
+    let mut widths: Vec<usize> = vec![1, 3, 5];
+    let wide = (((period as f64 * 0.15).round() as usize) / 2) * 2 + 1;
+    if wide > 5 {
+        widths.push(wide);
+    }
+    widths.retain(|&w| w <= period);
+    let none = PhaseTest {
+        p: 1.0,
+        width: 1,
+        centre: 0,
+        units_in: 0,
+        exact: false,
+        spread: 0.0,
     };
-    let m = (0..period)
-        .map(|centre| first.iter().filter(|f| within(f.1, centre)).count())
-        .max()
-        .unwrap_or(0);
-    let q = width as f64 / period as f64;
-    let choose =
-        |n: usize, r: usize| (0..r).fold(1.0, |acc, i| acc * (n - i) as f64 / (i + 1) as f64);
-    let tail: f64 = (m..=k)
-        .map(|j| choose(k, j) * q.powi(j as i32) * (1.0 - q).powi((k - j) as i32))
-        .sum();
-    (tail * period as f64).min(1.0)
+    if period == 0 || n_units < 2 || widths.is_empty() {
+        return none;
+    }
+    let per_unit = expected.max(1e-12) / n_units as f64;
+    let distance = |a: usize, b: usize| {
+        let d = a.abs_diff(b);
+        d.min(period - d)
+    };
+    let mut best = none;
+    for &w in &widths {
+        let half = w / 2;
+        // Chance that a unit has at least one site starting in a window of
+        // w columns (out of `period`)
+        let q = 1.0 - (-per_unit * w as f64 / period as f64).exp();
+        for centre in 0..period {
+            let mut units: Vec<usize> = places
+                .iter()
+                .filter(|pl| distance(pl.column, centre) <= half)
+                .map(|pl| pl.unit)
+                .collect();
+            units.sort_unstable();
+            units.dedup();
+            if units.len() < 2 {
+                continue;
+            }
+            let p = (binomial_upper(n_units, units.len(), q) * period as f64 * widths.len() as f64)
+                .min(1.0);
+            // The window covering the most copies, the narrowest of those
+            // (so copies that agree exactly read as exact), then lowest p
+            let better = units.len() > best.units_in
+                || (units.len() == best.units_in
+                    && (w < best.width || (w == best.width && p < best.p)));
+            if better {
+                // The in-window site of each unit nearest the centre
+                let mut columns: Vec<usize> = units
+                    .iter()
+                    .map(|&u| {
+                        places
+                            .iter()
+                            .filter(|pl| pl.unit == u && distance(pl.column, centre) <= half)
+                            .min_by_key(|pl| distance(pl.column, centre))
+                            .unwrap()
+                            .column
+                    })
+                    .collect();
+                columns.sort_unstable();
+                let mode = *columns
+                    .iter()
+                    .max_by_key(|&&c| columns.iter().filter(|&&d| d == c).count())
+                    .unwrap();
+                best = PhaseTest {
+                    p,
+                    width: w,
+                    centre,
+                    units_in: units.len(),
+                    exact: columns.iter().all(|&c| c == mode),
+                    spread: columns
+                        .iter()
+                        .map(|&c| distance(c, mode) as f64)
+                        .sum::<f64>()
+                        / columns.len() as f64,
+                };
+            }
+        }
+    }
+    best
 }
 
 /// Coiled-coil heptad check: for the best register, the hydrophobic
@@ -1606,7 +1909,7 @@ mod tests {
             a.units.len()
         );
         let spans: Vec<(usize, usize)> = starts.iter().map(|&s| (s, s + 2)).collect();
-        let m = motif_in_cassette("LIG_AP2alpha_2", &spans, &a).unwrap();
+        let m = motif_in_cassette("LIG_AP2alpha_2", &spans, &a, 0.1).unwrap();
         assert_eq!(m.kind, MotifKind::Periodic, "{m:?}");
         assert!(m.phase_p < 1e-4 && m.occupancy > 0.8, "{m:?}");
         // Plain modulo misses the phase once unit lengths vary
@@ -1630,7 +1933,7 @@ mod tests {
         let spans: Vec<(usize, usize)> = (0..6)
             .flat_map(|u| [(1 + 11 * u, 3 + 11 * u), (7 + 11 * u, 9 + 11 * u)])
             .collect();
-        let m = motif_in_cassette("LIG_AP2alpha_2", &spans, &a).unwrap();
+        let m = motif_in_cassette("LIG_AP2alpha_2", &spans, &a, 0.1).unwrap();
         assert_eq!(m.per_unit, 2, "{m:?}");
         assert_eq!(m.kind, MotifKind::Periodic, "{m:?}");
     }
@@ -1647,7 +1950,7 @@ mod tests {
             &AlignSettings::default(),
         )
         .unwrap();
-        let m = motif_in_cassette("X", &[(31, 33)], &a).unwrap();
+        let m = motif_in_cassette("X", &[(31, 33)], &a, 0.01).unwrap();
         assert_eq!(m.kind, MotifKind::UnitSpecific);
     }
 
@@ -1768,18 +2071,87 @@ mod tests {
     }
 
     #[test]
-    fn three_sites_in_one_column_are_in_phase() {
+    fn phase_tolerates_jiggle_and_knows_rarity() {
         let at = |unit: usize, column: usize| Place {
             unit,
             column,
             inserted: false,
         };
-        // Phactr1's RPEL triple: column 10 of a 38 residue unit, 3 of 3 units
-        let p = same_column_p(&[at(0, 10), at(1, 10), at(2, 11)], 38);
-        assert!((p - 0.0187).abs() < 0.002, "{p}");
+        // Phactr1's RPEL triple: columns 10, 10, 11 of a 38-residue unit in
+        // 3 of 4 units, for a motif expected 0.004 times by chance
+        let rpel = [at(1, 10), at(2, 10), at(3, 11)];
+        let t = phase_test(&rpel, 38, 4, 0.004);
+        assert!(t.p < 1e-6, "{t:?}");
+        assert_eq!((t.units_in, t.exact), (3, false), "{t:?}");
+        // The same positions for a common motif (expected 4 times): weak
+        let t = phase_test(&rpel, 38, 4, 4.0);
+        assert!(t.p > 0.05, "{t:?}");
+        // Exactly one column
+        let t = phase_test(&[at(0, 5), at(1, 5), at(2, 5)], 38, 3, 0.01);
+        assert!(t.exact && t.width == 1, "{t:?}");
+        // Jiggling by up to 2 columns over 8 units is still in phase, and
+        // described as such
+        let jiggled: Vec<Place> = [20, 21, 19, 22, 20, 18, 21, 20]
+            .iter()
+            .enumerate()
+            .map(|(u, &c)| at(u, c))
+            .collect();
+        let t = phase_test(&jiggled, 40, 8, 1.0);
+        assert!(
+            t.p < 1e-4 && !t.exact && t.width >= 3 && t.units_in == 8,
+            "{t:?}"
+        );
         // Spread across the unit: no phase
-        assert_eq!(same_column_p(&[at(0, 2), at(1, 15), at(2, 30)], 38), 1.0);
-        // Too few sites to say
-        assert_eq!(same_column_p(&[at(0, 10), at(1, 10)], 38), 1.0);
+        let spread: Vec<Place> = [2, 12, 25, 33, 7, 18]
+            .iter()
+            .enumerate()
+            .map(|(u, &c)| at(u, c))
+            .collect();
+        assert!(phase_test(&spread, 40, 6, 3.0).p > 0.05);
+    }
+
+    #[test]
+    fn history_finds_inherited_lost_and_gained_motifs() {
+        // Eight copies of YSPTSPS; copy 3 has lost its Y (FSPTSPS), copy 5
+        // has gained a second Y at column 4 (YSPTYPS)
+        let units: Vec<&[u8]> = vec![
+            b"YSPTSPS", b"YSPTSPS", b"YSPTSPS", b"FSPTSPS", b"YSPTSPS", b"YSPTYPS", b"YSPTSPS",
+            b"YSPTSPS",
+        ];
+        let seq: Vec<u8> = units.concat();
+        let a = align(&seq, 1, 7, &Matrix::edssmat62(), &AlignSettings::default()).unwrap();
+        // "Motif": a Y (sites as 1-residue spans at every Y)
+        let spans: Vec<(usize, usize)> = seq
+            .iter()
+            .enumerate()
+            .filter(|(_, &r)| r == b'Y')
+            .map(|(i, _)| (i + 1, i + 1))
+            .collect();
+        let m = motif_in_cassette("Y", &spans, &a, 0.5).unwrap();
+        let y_column = (0..7).find(|&c| a.columns[c].consensus == b'Y').unwrap();
+        let h = history(&m, &a, &seq, &[y_column]);
+        let copy_of = |pos: usize| a.place(pos).unwrap().unit;
+        assert_eq!(h.lost, vec![copy_of(22)], "{h:?}");
+        assert_eq!(h.gains.len(), 1, "{h:?}");
+        assert_eq!((h.gains[0].start, h.gains[0].changes), (40, 1), "{h:?}");
+        let mut m = m;
+        m.classify(h);
+        assert_eq!(m.kind, MotifKind::Periodic);
+        assert_eq!(m.missing_units, vec![copy_of(22)]);
+        // A poly-proline run: a P matches at every column, so it is
+        // throughout the unit, not a place in it
+        let poly = b"PPAPPGPPAPPGPPAPPGPPAPPG".to_vec();
+        let a = align(&poly, 1, 6, &Matrix::edssmat62(), &AlignSettings::default()).unwrap();
+        let spans: Vec<(usize, usize)> = poly
+            .iter()
+            .enumerate()
+            .filter(|(_, &r)| r == b'P')
+            .map(|(i, _)| (i + 1, i + 1))
+            .collect();
+        let mut m = motif_in_cassette("P", &spans, &a, 10.0).unwrap();
+        let p_columns: Vec<usize> = (0..6).filter(|&c| a.columns[c].consensus == b'P').collect();
+        let h = history(&m, &a, &poly, &p_columns);
+        m.classify(h);
+        assert_eq!(m.kind, MotifKind::Throughout, "{m:?}");
     }
 }
